@@ -1,28 +1,43 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
-
-function Home() {
-  return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-slate-950 px-4 text-slate-100">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 text-center shadow-xl">
-        <span className="inline-block rounded-full bg-purple-500/15 px-3 py-1 text-xs font-medium text-purple-300">
-          Phase 0 Ready
-        </span>
-        <h1 className="mt-4 text-3xl font-bold tracking-tight text-white">
-          MovieTogether
-        </h1>
-        <p className="mt-2 text-sm text-slate-400">
-          Watch videos in sync with friends.
-        </p>
-      </div>
-    </main>
-  )
-}
+import Landing from './pages/Landing'
+import Login from './pages/Login'
+import Register from './pages/Register'
+import VerifyEmail from './pages/VerifyEmail'
+import ForgotPassword from './pages/ForgotPassword'
+import ResetPassword from './pages/ResetPassword'
+import Dashboard from './pages/Dashboard'
+import CreateRoom from './pages/CreateRoom'
+import JoinRoom from './pages/JoinRoom'
+import WatchRoom from './pages/WatchRoom'
+import Profile from './pages/Profile'
+import ReportAbuse from './pages/ReportAbuse'
+import Terms from './pages/Terms'
+import Privacy from './pages/Privacy'
+import NotFound from './pages/NotFound'
+import ErrorPage from './pages/ErrorPage'
+import { Navbar } from './components/layout/Navbar'
 
 export function App() {
   return (
     <BrowserRouter>
+      <Navbar />
       <Routes>
-        <Route path="*" element={<Home />} />
+        <Route path="/" element={<Landing />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/register" element={<Register />} />
+        <Route path="/verify-email" element={<VerifyEmail />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
+        <Route path="/dashboard" element={<Dashboard />} />
+        <Route path="/rooms/create" element={<CreateRoom />} />
+        <Route path="/join/:code" element={<JoinRoom />} />
+        <Route path="/room/:roomId" element={<WatchRoom />} />
+        <Route path="/profile" element={<Profile />} />
+        <Route path="/reports" element={<ReportAbuse />} />
+        <Route path="/terms" element={<Terms />} />
+        <Route path="/privacy" element={<Privacy />} />
+        <Route path="*" element={<NotFound />} />
+        <Route path="/error" element={<ErrorPage />} />
       </Routes>
     </BrowserRouter>
   )
