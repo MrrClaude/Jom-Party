@@ -191,4 +191,113 @@ describe('WatchRoom lightweight hybrid architecture', () => {
     expect(screen.queryByLabelText(/shared website url/i)).not.toBeInTheDocument()
     expect(screen.getByText(/read-only mode/i)).toBeInTheDocument()
   })
+
+  it('automatically plays a newly pasted native video link when host clicks Update link', async () => {
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    const changeSourceBodies: Array<Record<string, unknown>> = []
+
+    const fetchMock = vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.endsWith('/sanctum/csrf-cookie')) return Promise.resolve(new Response(null, { status: 204 }))
+      if (url.endsWith('/api/auth/user')) return Promise.resolve(jsonResponse(hostUser))
+      if (url.endsWith('/api/time')) {
+        return Promise.resolve(jsonResponse({ success: true, data: { server_time_ms: Date.now() } }))
+      }
+      if (url.endsWith('/api/rooms/AUTOPLAYLINK')) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              room: {
+                id: 'AUTOPLAYLINK',
+                public_id: 'AUTOPLAYLINK',
+                code: 'AUTOPLAY',
+                title: 'Auto Play Link Room',
+                host_id: 1,
+                is_host: true,
+                is_locked: false,
+                closed_at: null,
+                provider: 'file',
+                source_url: 'https://example.com/first.mp4',
+                shared_url: 'https://example.com/first.mp4',
+                position_ms: 0,
+                is_playing: false,
+                version: 1,
+                member_count: 1,
+                active_engine: 'native',
+                recommended_engine: 'native',
+                remote_browser_enabled: false,
+                remote_browser_active: false,
+              },
+            },
+          }),
+        )
+      }
+      if (url.endsWith('/api/rooms/AUTOPLAYLINK/members')) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: [
+              { user_id: 1, user_name: 'Windows Host', avatar_path: null, role: 'host', joined_at: null },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/api/rooms/AUTOPLAYLINK/playback') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        changeSourceBodies.push(body)
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              provider: 'file',
+              source_url: body.source_url,
+              position_ms: 0,
+              is_playing: true,
+              playback_rate: 1,
+              anchored_at: Date.now(),
+              version: 2,
+            },
+          }),
+        )
+      }
+      return Promise.resolve(jsonResponse({}, 404))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(
+      <AuthProvider>
+        <MemoryRouter initialEntries={['/room/AUTOPLAYLINK']}>
+          <Routes>
+            <Route path="/room/:roomId" element={<WatchRoom />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>,
+    )
+
+    expect(await screen.findByRole('heading', { name: 'Auto Play Link Room' })).toBeInTheDocument()
+
+    // Host pastes a new video link and clicks Update link
+    const linkInput = screen.getByLabelText(/video or website link/i)
+    fireEvent.change(linkInput, { target: { value: 'https://example.com/second.mp4' } })
+    fireEvent.click(screen.getByRole('button', { name: /update link/i }))
+
+    expect(await screen.findByText(/video link updated — playing now\./i)).toBeInTheDocument()
+    expect(changeSourceBodies).toHaveLength(1)
+    expect(changeSourceBodies[0]).toMatchObject({
+      action: 'change_source',
+      source_url: 'https://example.com/second.mp4',
+      auto_play: true,
+    })
+
+    // Video element loads the new source smoothly and plays automatically once metadata is ready
+    const videoEl = document.querySelector('video') as HTMLVideoElement
+    expect(loadSpy).toHaveBeenCalled()
+    fireEvent(videoEl, new Event('loadedmetadata'))
+    await vi.waitFor(() => {
+      expect(playSpy).toHaveBeenCalled()
+    })
+  })
 })

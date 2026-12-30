@@ -1843,6 +1843,7 @@ export function WatchRoom() {
 
     setBusyAction('source')
     try {
+      const autoPlay = detected.mode === 'synced_player'
       const res = await request<{ data: PlaybackState }>(
         `/rooms/${roomId}/playback`,
         {
@@ -1850,6 +1851,7 @@ export function WatchRoom() {
           body: JSON.stringify({
             action: 'change_source',
             source_url: sourceDraft.trim(),
+            auto_play: autoPlay,
             ...(room.version ? { expected_version: room.version } : {}),
           }),
         },
@@ -1860,7 +1862,11 @@ export function WatchRoom() {
           forceSeek: true,
         })
       }
-      setActionSuccess('Room link updated.')
+      setActionSuccess(
+        res.data?.is_playing
+          ? 'Video link updated — playing now.'
+          : 'Room link updated.',
+      )
     } catch (err) {
       setActionError(err instanceof ApiError ? err.message : 'Could not update room link.')
     } finally {

@@ -169,6 +169,8 @@ export class YouTubePlayerAdapter implements PlayerAdapter {
       if (this.currentVideoId !== videoId) {
         this.currentVideoId = videoId
         this.player.cueVideoById(videoId, 0)
+        // Notify sync layer so the newly loaded video immediately plays/seeks per server state
+        this.readyListeners.forEach((cb) => cb())
       }
       return
     }
@@ -236,7 +238,7 @@ export class YouTubePlayerAdapter implements PlayerAdapter {
         } else {
           resolve()
         }
-      }, 650)
+      }, 900)
     })
   }
 

@@ -112,6 +112,9 @@ export class VimeoPlayerAdapter implements PlayerAdapter {
       if (this.currentVideoId !== videoId) {
         this.currentVideoId = videoId
         await this.player.loadVideo(videoId)
+        if (!this.destroyed) {
+          this.readyListeners.forEach((cb) => cb())
+        }
       }
       return
     }

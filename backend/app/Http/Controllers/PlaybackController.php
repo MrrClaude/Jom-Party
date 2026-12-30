@@ -89,10 +89,19 @@ class PlaybackController extends ApiController
                 $updates['version'] = $playback->version + 1;
             } elseif ($validated['action'] === 'change_source') {
                 $newUrl = $validated['source_url'];
+                $newProvider = SafeMediaUrl::detectProvider($newUrl);
+                $wantAutoPlay = array_key_exists('auto_play', $validated)
+                    ? (bool) $validated['auto_play']
+                    : true;
+                $canAutoPlay = $wantAutoPlay
+                    && $this->engines->isNativeProvider($newProvider)
+                    && ! $room->screen_sharing_active
+                    && ! $room->remote_browser_active;
+
                 $updates['source_url'] = $newUrl;
-                $updates['provider'] = SafeMediaUrl::detectProvider($newUrl);
+                $updates['provider'] = $newProvider;
                 $updates['position_ms'] = 0;
-                $updates['is_playing'] = false;
+                $updates['is_playing'] = $canAutoPlay;
                 $updates['anchored_at'] = $nowMs;
                 $updates['version'] = $playback->version + 1;
 

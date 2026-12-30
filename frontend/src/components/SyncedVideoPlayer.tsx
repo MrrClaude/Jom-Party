@@ -81,10 +81,13 @@ export function SyncedVideoPlayer({
   const adapterRef = useRef<PlayerAdapter | null>(null)
   const appliedDuckRef = useRef(1)
   const [scrubValueMs, setScrubValueMs] = useState<number | null>(null)
-  const [readySourceUrl, setReadySourceUrl] = useState<string | null>(null)
+  const [readyProvider, setReadyProvider] = useState<string | null>(null)
   const { duckingTargetMultiplier } = useWebRTC()
-  const sdkReady = readySourceUrl === sourceUrl
+  const sdkReady = readyProvider === provider
 
+  // Create/destroy the underlying player adapter ONLY when `provider` changes
+  // so switching between two links of the same provider (e.g. YouTube -> YouTube)
+  // loads smoothly in-place without flashing or losing autoplay readiness.
   useEffect(() => {
     let adapter: PlayerAdapter | null = null
     let offReady: (() => void) | null = null
@@ -104,15 +107,11 @@ export function SyncedVideoPlayer({
     }
 
     if (adapter) {
-      offReady = adapter.onReady(() => setReadySourceUrl(sourceUrl))
+      offReady = adapter.onReady(() => setReadyProvider(provider))
     }
 
     adapterRef.current = adapter
     onAdapterChange(adapter)
-
-    if (adapter && sourceUrl) {
-      void adapter.load(sourceUrl)
-    }
 
     return () => {
       offReady?.()
@@ -120,7 +119,14 @@ export function SyncedVideoPlayer({
       onAdapterChange(null)
       adapter?.destroy()
     }
-  }, [onAdapterChange, provider, sourceUrl])
+  }, [onAdapterChange, provider])
+
+  // Load new video URL smoothly into the active adapter whenever sourceUrl changes
+  useEffect(() => {
+    if (adapterRef.current && sourceUrl) {
+      void adapterRef.current.load(sourceUrl)
+    }
+  }, [provider, sourceUrl])
 
   // Smooth non-destructive audio ducking on native synced movie players
   useEffect(() => {
@@ -181,7 +187,6 @@ export function SyncedVideoPlayer({
             controls
             playsInline
             className="aspect-video w-full bg-black"
-            src={sourceUrl}
           >
             Your browser does not support HTML5 video playback.
           </video>
