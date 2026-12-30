@@ -37,7 +37,7 @@ If the host disconnects, playback continues. After 10 minutes, the longest-prese
 7. Profile: name, avatar, password, history, favorites, delete account
 8. Terms, Privacy, Report abuse, 404, error page
 
-**Design:** premium dark theme, purple and blue accents, rounded cards. Desktop: player left, chat and participants right. Mobile: player on top, tabs for chat and participants. Keyboard accessible, visible focus, WCAG AA contrast.
+**Design:** premium dark theme, purple and blue accents, Discord-style minimal sidebar. Desktop: Discord-style sidebar left (voice channel, participants, guest control, host settings, sticky bottom user voice dock), video player right. Mobile: player on top, compact voice dock and stacked sidebar sections below. Keyboard accessible, visible focus, WCAG AA contrast.
 
 ## 5. Database
 All tables have `id` and timestamps. Add foreign keys and indexes.

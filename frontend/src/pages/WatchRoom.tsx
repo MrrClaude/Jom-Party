@@ -29,12 +29,7 @@ import { Input } from '../components/ui/Input'
 import { Alert } from '../components/ui/Alert'
 import { Avatar } from '../components/ui/Avatar'
 import { Badge } from '../components/ui/Badge'
-import {
-  Card,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '../components/ui/Card'
+import { Card } from '../components/ui/Card'
 import { Spinner } from '../components/ui/Spinner'
 import {
   GuestControlPanel,
@@ -42,7 +37,7 @@ import {
 } from '../components/GuestControlPanel'
 import { SharedWebsiteViewer } from '../components/SharedWebsiteViewer'
 import { SyncedVideoPlayer } from '../components/SyncedVideoPlayer'
-import { VoiceChat } from '../components/VoiceChat'
+import { VoiceChat, VoiceUserDock } from '../components/VoiceChat'
 
 const LazyRemoteBrowserStage = lazy(() =>
   import('../components/RemoteBrowserStage').then((m) => ({
@@ -1946,8 +1941,300 @@ export function WatchRoom() {
         {actionError && <Alert type="error">{actionError}</Alert>}
         {actionSuccess && <Alert type="success">{actionSuccess}</Alert>}
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          <div className="lg:col-span-2 space-y-4">
+        {/* Discord-style layout: Left Sidebar + Right Video Stage (Mobile: Video Stage on top) */}
+        <div className="flex flex-col lg:flex-row gap-5 items-start">
+          <aside className="order-2 lg:order-1 w-full lg:w-[300px] lg:shrink-0 lg:sticky lg:top-20 rounded-2xl border border-slate-800/90 bg-[#14151a] overflow-hidden flex flex-col lg:h-[calc(100vh-13.5rem)] lg:min-h-[460px]">
+            <div className="flex-1 overflow-y-auto p-3 space-y-5">
+              {/* 1. Discord-style Voice Channel */}
+              <VoiceChat isClosed={isClosed} />
+
+              {/* 2. Discord-style Participants List */}
+              <section
+                aria-label="Participants"
+                className="border-t border-slate-800/80 pt-4 space-y-2"
+              >
+                <div className="flex items-center justify-between px-2">
+                  <h2 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <Users className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
+                    Participants — {members.length}
+                  </h2>
+                  <button
+                    type="button"
+                    aria-label="Refresh participants"
+                    disabled={membersLoading}
+                    onClick={() => void loadMembers()}
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${membersLoading ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                {membersError && (
+                  <div className="px-1">
+                    <Alert type="error">{membersError}</Alert>
+                  </div>
+                )}
+
+                {membersLoading && members.length === 0 ? (
+                  <p className="px-2 py-2 text-xs text-slate-500">
+                    Loading participants...
+                  </p>
+                ) : members.length === 0 ? (
+                  <p className="px-2 py-2 text-xs text-slate-500">
+                    No active participants yet.
+                  </p>
+                ) : (
+                  <ul className="space-y-1">
+                    {members.map((member) => {
+                      const isSelf = Number(user?.id) === member.user_id
+                      const isOnline =
+                        onlineUserIds.length > 0 &&
+                        onlineUserIds.includes(member.user_id)
+                      const canModerate =
+                        room.is_host && !isClosed && member.role !== 'host' && !isSelf
+
+                      return (
+                        <li
+                          key={member.user_id}
+                          className="rounded-lg px-2 py-1.5 hover:bg-[#1e2028] transition-colors space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="relative shrink-0">
+                                <Avatar
+                                  name={member.user_name ?? 'User'}
+                                  src={member.avatar_path ?? undefined}
+                                  size={32}
+                                />
+                                <span
+                                  title={isOnline ? 'Online' : 'In room'}
+                                  aria-label={isOnline ? 'Online' : 'In room'}
+                                  className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full ring-2 ring-[#14151a] ${
+                                    isOnline
+                                      ? 'bg-emerald-400'
+                                      : 'bg-slate-600 border-2 border-[#14151a]'
+                                  }`}
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-slate-100 truncate">
+                                  {member.user_name ?? 'Member'}
+                                  {isSelf ? ' (You)' : ''}
+                                </p>
+                                <p className="text-[11px] text-slate-400">
+                                  {member.role === 'host' ? 'Host' : 'Member'}
+                                </p>
+                              </div>
+                            </div>
+                            {member.role === 'host' && (
+                              <Crown
+                                className="h-3.5 w-3.5 text-amber-400 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </div>
+
+                          {canModerate && (
+                            <div className="flex flex-wrap gap-1 pl-10">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                isLoading={busyAction === `transfer-${member.user_id}`}
+                                disabled={busyAction !== null}
+                                onClick={() => void handleTransferHost(member)}
+                                className="h-6 px-2 gap-1 text-[11px]"
+                              >
+                                <Crown className="h-3 w-3 text-amber-400" aria-hidden="true" />
+                                Make host
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                isLoading={busyAction === `kick-${member.user_id}`}
+                                disabled={busyAction !== null}
+                                onClick={() => void handleKick(member)}
+                                className="h-6 px-2 gap-1 text-[11px]"
+                              >
+                                <UserMinus className="h-3 w-3" aria-hidden="true" />
+                                Kick
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                isLoading={busyAction === `ban-${member.user_id}`}
+                                disabled={busyAction !== null}
+                                onClick={() => void handleBan(member)}
+                                className="h-6 px-2 gap-1 text-[11px]"
+                              >
+                                <Ban className="h-3 w-3" aria-hidden="true" />
+                                Ban
+                              </Button>
+                            </div>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </section>
+
+              {/* 3. Discord-style Guest Control */}
+              <div className="border-t border-slate-800/80 pt-4">
+                <GuestControlPanel
+                  isHost={room.is_host}
+                  isClosed={isClosed}
+                  currentUserId={user?.id !== undefined ? Number(user.id) : undefined}
+                  controlState={controlState}
+                  busyAction={busyAction}
+                  error={controlError}
+                  onToggleEnabled={(enabled) => void handleToggleGuestControl(enabled)}
+                  onRequestControl={() => void handleRequestControl()}
+                  onApproveRequest={(id) => void handleApproveControl(id)}
+                  onRejectRequest={(id) => void handleRejectControl(id)}
+                  onRevokeControl={() => void handleRevokeControl()}
+                />
+              </div>
+
+              {/* 4. Discord-style Host Controls */}
+              {room.is_host && (
+                <section
+                  aria-label="Host controls"
+                  className="border-t border-slate-800/80 pt-4 space-y-3"
+                >
+                  <h2 className="flex items-center gap-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <ShieldAlert className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
+                    Host controls
+                  </h2>
+
+                  <div className="px-1 space-y-4">
+                    <form onSubmit={handleChangeSource} className="space-y-2">
+                      <Input
+                        label="Video or website link"
+                        type="url"
+                        placeholder="https://..."
+                        value={sourceDraft}
+                        onChange={(e) => setSourceDraft(e.target.value)}
+                        disabled={isClosed || busyAction !== null}
+                        required
+                      />
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="secondary"
+                        isLoading={busyAction === 'source'}
+                        disabled={isClosed || busyAction !== null}
+                        className="w-full justify-center gap-1.5 text-xs"
+                      >
+                        <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        Update link
+                      </Button>
+                    </form>
+
+                    <form
+                      onSubmit={handleRename}
+                      className="border-t border-slate-800/70 pt-3 space-y-2"
+                    >
+                      <Input
+                        label="Room title"
+                        value={titleDraft}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        maxLength={120}
+                        disabled={isClosed || busyAction !== null}
+                        required
+                      />
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="secondary"
+                        isLoading={busyAction === 'rename'}
+                        disabled={isClosed || busyAction !== null}
+                        className="w-full justify-center text-xs"
+                      >
+                        Save title
+                      </Button>
+                    </form>
+
+                    <div className="border-t border-slate-800/70 pt-3 space-y-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full justify-start gap-2 text-xs"
+                        isLoading={busyAction === 'lock'}
+                        disabled={isClosed || busyAction !== null}
+                        onClick={() => void handleToggleLock()}
+                      >
+                        {room.is_locked ? (
+                          <>
+                            <Unlock className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                            Unlock room
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                            Lock room
+                          </>
+                        )}
+                      </Button>
+
+                      {!isClosed &&
+                        (confirmClose ? (
+                          <div className="rounded-lg border border-red-900/60 bg-red-950/30 p-2.5 space-y-2">
+                            <p className="text-[11px] text-red-200">
+                              Close this room for everyone? Playback and tab sharing will stop immediately.
+                            </p>
+                            <div className="flex gap-1.5">
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                isLoading={busyAction === 'close'}
+                                disabled={busyAction !== null}
+                                onClick={() => void handleCloseRoom()}
+                                className="flex-1 text-xs"
+                              >
+                                Confirm close
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyAction !== null}
+                                onClick={() => setConfirmClose(false)}
+                                className="text-xs"
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            className="w-full justify-start gap-2 text-xs"
+                            disabled={busyAction !== null}
+                            onClick={() => setConfirmClose(true)}
+                          >
+                            <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                            Close room
+                          </Button>
+                        ))}
+                    </div>
+                  </div>
+                </section>
+              )}
+            </div>
+
+            {/* Pinned Discord-style bottom user voice dock */}
+            <VoiceUserDock
+              userName={user?.name ?? 'You'}
+              avatarSrc={user?.avatar_path ?? undefined}
+              isClosed={isClosed}
+            />
+          </aside>
+
+          {/* Main Video Stage (Right on desktop, Top on mobile) */}
+          <div className="order-1 lg:order-2 flex-1 min-w-0 w-full space-y-4">
             <VideoStage
               roomId={room.public_id}
               sourceUrl={activeUrl}
@@ -1996,275 +2283,6 @@ export function WatchRoom() {
               onTapToJoinPlayback={() => void playbackSync.handleTapToJoinPlayback()}
             />
           </div>
-
-          <aside className="space-y-6">
-            <VoiceChat isClosed={isClosed} />
-            <Card>
-              <div className="flex items-center justify-between gap-2 mb-4">
-                <div>
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <Users className="h-4 w-4 text-purple-400" aria-hidden="true" />
-                    Participants ({members.length})
-                  </CardTitle>
-                  <CardDescription>
-                    Active members in this room
-                    {onlineUserIds.length > 0 ? ` · ${onlineUserIds.length} online` : ''}
-                  </CardDescription>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label="Refresh participants"
-                  disabled={membersLoading}
-                  onClick={() => void loadMembers()}
-                >
-                  <RefreshCw
-                    className={`h-4 w-4 ${membersLoading ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                </Button>
-              </div>
-
-              {membersError && (
-                <div className="mb-3">
-                  <Alert type="error">{membersError}</Alert>
-                </div>
-              )}
-
-              {membersLoading && members.length === 0 ? (
-                <div className="py-6 text-center text-sm text-slate-400">
-                  Loading participants...
-                </div>
-              ) : members.length === 0 ? (
-                <div className="py-6 text-center text-sm text-slate-400">
-                  No active participants yet.
-                </div>
-              ) : (
-                <ul className="divide-y divide-slate-800">
-                  {members.map((member) => {
-                    const isSelf = Number(user?.id) === member.user_id
-                    const isOnline =
-                      onlineUserIds.length > 0 && onlineUserIds.includes(member.user_id)
-                    const canModerate =
-                      room.is_host && !isClosed && member.role !== 'host' && !isSelf
-
-                    return (
-                      <li
-                        key={member.user_id}
-                        className="py-3 first:pt-0 last:pb-0 space-y-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="relative shrink-0">
-                              <Avatar
-                                name={member.user_name ?? 'User'}
-                                src={member.avatar_path ?? undefined}
-                                size={32}
-                              />
-                              {isOnline && (
-                                <span
-                                  title="Online"
-                                  aria-label="Online"
-                                  className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-slate-900"
-                                />
-                              )}
-                            </div>
-                            <span className="text-sm font-medium text-slate-100 truncate">
-                              {member.user_name ?? 'Member'}
-                              {isSelf ? ' (You)' : ''}
-                            </span>
-                          </div>
-                          {member.role === 'host' ? (
-                            <Badge variant="secondary" className="shrink-0">
-                              Host
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="shrink-0">
-                              Member
-                            </Badge>
-                          )}
-                        </div>
-
-                        {canModerate && (
-                          <div className="flex flex-wrap gap-1.5 pl-10">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              isLoading={busyAction === `transfer-${member.user_id}`}
-                              disabled={busyAction !== null}
-                              onClick={() => void handleTransferHost(member)}
-                              className="gap-1 text-xs"
-                            >
-                              <Crown className="h-3 w-3 text-amber-400" aria-hidden="true" />
-                              Make host
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              isLoading={busyAction === `kick-${member.user_id}`}
-                              disabled={busyAction !== null}
-                              onClick={() => void handleKick(member)}
-                              className="gap-1 text-xs"
-                            >
-                              <UserMinus className="h-3 w-3" aria-hidden="true" />
-                              Kick
-                            </Button>
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              isLoading={busyAction === `ban-${member.user_id}`}
-                              disabled={busyAction !== null}
-                              onClick={() => void handleBan(member)}
-                              className="gap-1 text-xs"
-                            >
-                              <Ban className="h-3 w-3" aria-hidden="true" />
-                              Ban
-                            </Button>
-                          </div>
-                        )}
-                      </li>
-                    )
-                  })}
-                </ul>
-              )}
-            </Card>
-
-            <GuestControlPanel
-              isHost={room.is_host}
-              isClosed={isClosed}
-              currentUserId={user?.id !== undefined ? Number(user.id) : undefined}
-              controlState={controlState}
-              busyAction={busyAction}
-              error={controlError}
-              onToggleEnabled={(enabled) => void handleToggleGuestControl(enabled)}
-              onRequestControl={() => void handleRequestControl()}
-              onApproveRequest={(id) => void handleApproveControl(id)}
-              onRejectRequest={(id) => void handleRejectControl(id)}
-              onRevokeControl={() => void handleRevokeControl()}
-            />
-
-            {room.is_host && (
-              <Card>
-                <CardHeader className="flex-col items-start gap-1">
-                  <CardTitle className="flex items-center gap-2 text-base">
-                    <ShieldAlert className="h-4 w-4 text-purple-400" aria-hidden="true" />
-                    Host controls
-                  </CardTitle>
-                  <CardDescription>
-                    Change link, share a Chrome tab, lock, rename, or close this room.
-                  </CardDescription>
-                </CardHeader>
-
-                <div className="mt-4 space-y-5">
-                  <form onSubmit={handleChangeSource} className="space-y-3">
-                    <Input
-                      label="Video or website link"
-                      type="url"
-                      placeholder="https://..."
-                      value={sourceDraft}
-                      onChange={(e) => setSourceDraft(e.target.value)}
-                      disabled={isClosed || busyAction !== null}
-                      required
-                    />
-                    <Button
-                      type="submit"
-                      size="sm"
-                      variant="secondary"
-                      isLoading={busyAction === 'source'}
-                      disabled={isClosed || busyAction !== null}
-                      className="gap-1.5"
-                    >
-                      <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Update link
-                    </Button>
-                  </form>
-
-                  <form
-                    onSubmit={handleRename}
-                    className="border-t border-slate-800 pt-4 space-y-3"
-                  >
-                    <Input
-                      label="Room title"
-                      value={titleDraft}
-                      onChange={(e) => setTitleDraft(e.target.value)}
-                      maxLength={120}
-                      disabled={isClosed || busyAction !== null}
-                      required
-                    />
-                    <Button
-                      type="submit"
-                      size="sm"
-                      variant="secondary"
-                      isLoading={busyAction === 'rename'}
-                      disabled={isClosed || busyAction !== null}
-                    >
-                      Save title
-                    </Button>
-                  </form>
-
-                  <div className="border-t border-slate-800 pt-4 space-y-2.5">
-                    <Button
-                      variant="outline"
-                      className="w-full justify-start gap-2"
-                      isLoading={busyAction === 'lock'}
-                      disabled={isClosed || busyAction !== null}
-                      onClick={() => void handleToggleLock()}
-                    >
-                      {room.is_locked ? (
-                        <>
-                          <Unlock className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                          Unlock room
-                        </>
-                      ) : (
-                        <>
-                          <Lock className="h-4 w-4 text-amber-400" aria-hidden="true" />
-                          Lock room
-                        </>
-                      )}
-                    </Button>
-
-                    {!isClosed &&
-                      (confirmClose ? (
-                        <div className="rounded-lg border border-red-900/60 bg-red-950/30 p-3 space-y-2.5">
-                          <p className="text-xs text-red-200">
-                            Close this room for everyone? Playback and screen sharing will stop immediately, and all members will be removed.
-                          </p>
-                          <div className="flex gap-2">
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              isLoading={busyAction === 'close'}
-                              disabled={busyAction !== null}
-                              onClick={() => void handleCloseRoom()}
-                            >
-                              Confirm close
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={busyAction !== null}
-                              onClick={() => setConfirmClose(false)}
-                            >
-                              Cancel
-                            </Button>
-                          </div>
-                        </div>
-                      ) : (
-                        <Button
-                          variant="danger"
-                          className="w-full justify-start gap-2"
-                          disabled={busyAction !== null}
-                          onClick={() => setConfirmClose(true)}
-                        >
-                          <XCircle className="h-4 w-4" aria-hidden="true" />
-                          Close room
-                        </Button>
-                      ))}
-                  </div>
-                </div>
-              </Card>
-            )}
-          </aside>
         </div>
       </div>
     </div>

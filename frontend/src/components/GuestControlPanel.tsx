@@ -7,9 +7,7 @@ import {
   X,
 } from 'lucide-react'
 import { Alert } from './ui/Alert'
-import { Badge } from './ui/Badge'
 import { Button } from './ui/Button'
-import { Card, CardDescription, CardHeader, CardTitle } from './ui/Card'
 
 export interface PendingControlRequest {
   id: number
@@ -71,164 +69,156 @@ export function GuestControlPanel({
 
   if (isHost) {
     return (
-      <Card>
-        <CardHeader className="flex-col items-start gap-1">
-          <div className="flex w-full items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Hand className="h-4 w-4 text-purple-400" aria-hidden="true" />
-              Guest control
-            </CardTitle>
-            {controlState.pending_requests.length > 0 && (
-              <Badge variant="secondary">
-                {controlState.pending_requests.length} pending
-              </Badge>
-            )}
-          </div>
-          <CardDescription>
-            Approve one guest at a time to control native playback (Play, Pause, Seek, Speed). Tab sharing and website navigation stay host-only.
-          </CardDescription>
-        </CardHeader>
+      <section aria-label="Guest control" className="space-y-2.5">
+        <div className="flex items-center justify-between px-2">
+          <h2 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <Hand className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
+            Guest control
+          </h2>
+          {controlState.pending_requests.length > 0 ? (
+            <span className="rounded-full bg-purple-500/20 px-2 py-0.5 text-[10px] font-semibold text-purple-200">
+              {controlState.pending_requests.length} pending
+            </span>
+          ) : (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                controlState.guest_control_enabled
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {controlState.guest_control_enabled ? 'ON' : 'OFF'}
+            </span>
+          )}
+        </div>
 
-        <div className="mt-4 space-y-4">
+        <p className="px-2 text-[11px] text-slate-400 leading-relaxed">
+          Approve one guest for native playback only (Play, Pause, Seek, Speed).
+        </p>
+
+        <div className="px-1 space-y-2">
           <Button
-            variant={controlState.guest_control_enabled ? 'outline' : 'default'}
-            className="w-full justify-start gap-2"
+            variant={controlState.guest_control_enabled ? 'outline' : 'secondary'}
+            size="sm"
+            className="w-full justify-start gap-2 text-xs"
             isLoading={busyAction === 'control-toggle'}
             disabled={isClosed || busyAction !== null}
             onClick={() => onToggleEnabled(!controlState.guest_control_enabled)}
           >
             {controlState.guest_control_enabled ? (
               <>
-                <ShieldOff className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                <ShieldOff className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
                 Disable Guest Control
               </>
             ) : (
               <>
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                <ShieldCheck className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
                 Allow Guest Control
               </>
             )}
           </Button>
 
-          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-            <p className="text-xs uppercase tracking-wider text-slate-400">
-              Active controller
-            </p>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-medium text-white flex items-center gap-1.5">
-                <UserCheck className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                {hasActiveGuest
-                  ? `${controlState.controller_name ?? 'Guest'} (Guest)`
-                  : 'Host (You)'}
-              </span>
-              {hasActiveGuest && (
-                <Button
-                  variant="danger"
-                  size="sm"
-                  isLoading={busyAction === 'control-revoke'}
-                  disabled={isClosed || busyAction !== null}
-                  onClick={onRevokeControl}
-                  className="text-xs"
-                >
-                  Take back control
-                </Button>
-              )}
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-[#1b1d24] px-2.5 py-2">
+            <div className="min-w-0">
+              <p className="text-[10px] uppercase tracking-wider text-slate-500">
+                Controller
+              </p>
+              <p className="text-xs font-medium text-slate-100 flex items-center gap-1.5 truncate">
+                <UserCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {hasActiveGuest
+                    ? `${controlState.controller_name ?? 'Guest'} (Guest)`
+                    : 'Host (You)'}
+                </span>
+              </p>
             </div>
+            {hasActiveGuest && (
+              <Button
+                variant="danger"
+                size="sm"
+                isLoading={busyAction === 'control-revoke'}
+                disabled={isClosed || busyAction !== null}
+                onClick={onRevokeControl}
+                className="h-7 px-2 text-[11px] shrink-0"
+              >
+                Take back control
+              </Button>
+            )}
           </div>
 
-          {controlState.guest_control_enabled && (
-            <div className="space-y-2">
-              <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                Pending requests
-              </p>
-              {controlState.pending_requests.length === 0 ? (
-                <p className="text-xs text-slate-500">
-                  No pending requests. Members can click “Request Control” to ask for permission.
-                </p>
-              ) : (
-                <ul className="space-y-2">
-                  {controlState.pending_requests.map((req) => (
-                    <li
-                      key={req.id}
-                      className="rounded-lg border border-purple-500/30 bg-purple-500/10 p-2.5 space-y-2"
+          {controlState.guest_control_enabled && controlState.pending_requests.length > 0 && (
+            <ul className="space-y-1.5">
+              {controlState.pending_requests.map((req) => (
+                <li
+                  key={req.id}
+                  className="rounded-lg border border-purple-500/30 bg-purple-500/10 p-2 space-y-1.5"
+                >
+                  <p className="text-xs text-purple-100 font-medium">
+                    {req.user_name} requested control
+                  </p>
+                  <div className="flex gap-1.5">
+                    <Button
+                      size="sm"
+                      isLoading={busyAction === `control-approve-${req.id}`}
+                      disabled={isClosed || busyAction !== null}
+                      onClick={() => onApproveRequest(req.id)}
+                      className="h-7 flex-1 gap-1 text-[11px]"
                     >
-                      <p className="text-sm text-purple-100 font-medium">
-                        {req.user_name} requested control
-                      </p>
-                      <div className="flex gap-2">
-                        <Button
-                          size="sm"
-                          isLoading={busyAction === `control-approve-${req.id}`}
-                          disabled={isClosed || busyAction !== null}
-                          onClick={() => onApproveRequest(req.id)}
-                          className="gap-1 text-xs"
-                        >
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                          Allow
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          isLoading={busyAction === `control-reject-${req.id}`}
-                          disabled={isClosed || busyAction !== null}
-                          onClick={() => onRejectRequest(req.id)}
-                          className="gap-1 text-xs"
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden="true" />
-                          Reject
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                      Allow
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      isLoading={busyAction === `control-reject-${req.id}`}
+                      disabled={isClosed || busyAction !== null}
+                      onClick={() => onRejectRequest(req.id)}
+                      className="h-7 flex-1 gap-1 text-[11px]"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                      Reject
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           )}
 
           {error && <Alert type="error">{error}</Alert>}
         </div>
-      </Card>
+      </section>
     )
   }
 
   // Ordinary Member view
   return (
-    <Card>
-      <CardHeader className="flex-col items-start gap-1">
-        <div className="flex w-full items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Hand className="h-4 w-4 text-purple-400" aria-hidden="true" />
-            Playback control
-          </CardTitle>
-          {isMeController ? (
-            <Badge variant="secondary">You have control</Badge>
-          ) : myStatus === 'pending' ? (
-            <Badge variant="outline">Pending</Badge>
-          ) : hasActiveGuest ? (
-            <Badge variant="outline">
-              Controlled by {controlState.controller_name ?? 'Guest'}
-            </Badge>
-          ) : (
-            <Badge variant="outline">Host in control</Badge>
-          )}
-        </div>
-        <CardDescription>
-          {controlState.guest_control_enabled
-            ? 'Request permission from the host to control native video playback (Play, Pause, Seek, Speed).'
-            : 'Guest control is currently disabled by the host.'}
-        </CardDescription>
-      </CardHeader>
+    <section aria-label="Playback control" className="space-y-2">
+      <div className="flex items-center justify-between px-2">
+        <h2 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+          <Hand className="h-3.5 w-3.5 text-purple-400" aria-hidden="true" />
+          Playback control
+        </h2>
+        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+          {isMeController
+            ? 'You'
+            : myStatus === 'pending'
+              ? 'Pending'
+              : hasActiveGuest
+                ? (controlState.controller_name ?? 'Guest')
+                : 'Host only'}
+        </span>
+      </div>
 
-      <div className="mt-4 space-y-3">
+      <div className="px-1 space-y-2">
         {isMeController ? (
           <>
             <Alert type="success" title="Approved — You have control">
-              You can now control native video playback (Play, Pause, Seek, Speed). Website navigation and tab sharing remain host-only.
+              You can control native playback (Play, Pause, Seek, Speed).
             </Alert>
             <Button
               variant="outline"
               size="sm"
-              className="w-full"
+              className="w-full text-xs"
               isLoading={busyAction === 'control-revoke'}
               disabled={isClosed || busyAction !== null}
               onClick={onRevokeControl}
@@ -254,22 +244,27 @@ export function GuestControlPanel({
               </Alert>
             )}
 
-            {controlState.guest_control_enabled && (
+            {controlState.guest_control_enabled ? (
               <Button
-                className="w-full gap-2"
+                size="sm"
+                className="w-full gap-1.5 text-xs"
                 isLoading={busyAction === 'control-request'}
                 disabled={isClosed || busyAction !== null || myStatus === 'pending'}
                 onClick={onRequestControl}
               >
-                <Hand className="h-4 w-4" aria-hidden="true" />
+                <Hand className="h-3.5 w-3.5" aria-hidden="true" />
                 {myStatus === 'pending' ? 'Request pending...' : 'Request Control'}
               </Button>
+            ) : (
+              <p className="px-1 text-[11px] text-slate-500">
+                Host controls playback. Request button appears if enabled by host.
+              </p>
             )}
           </>
         )}
 
         {error && <Alert type="error">{error}</Alert>}
       </div>
-    </Card>
+    </section>
   )
 }
