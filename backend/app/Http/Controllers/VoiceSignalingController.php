@@ -1,0 +1,170 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Events\VoiceSignalSent;
+use App\Models\Room;
+use App\Support\SafeBroadcast;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+
+class VoiceSignalingController extends ApiController
+{
+    private const QUEUE_TTL = 300;
+
+    public function peers(Request $request, string $roomId)
+    {
+        $room = Room::where('public_id', $roomId)->firstOrFail();
+
+        if ($room->closed_at) {
+            return $this->error('This room has been closed by the host.', 410);
+        }
+
+        $this->authorize('view', $room);
+
+        $members = $room->members()
+            ->whereNull('left_at')
+            ->whereNull('banned_at')
+            ->with('user:id,name,avatar_path')
+            ->get();
+
+        $turn = config('services.rtc.turn');
+
+        return $this->success([
+            'room' => [
+                'public_id' => $room->public_id,
+            ],
+            'peers' => $members->map(function ($member) use ($room) {
+                return [
+                    'id' => (string) $member->user_id,
+                    'name' => $member->user?->name ?? 'Participant',
+                    'avatar' => $member->user?->avatar_path ?? '',
+                    'is_host' => (int) $member->user_id === (int) $room->host_id,
+                ];
+            })->values(),
+            'turn' => ($turn && ! empty($turn['urls'])) ? [
+                'urls' => $turn['urls'],
+                'username' => $turn['username'],
+                'credential' => $turn['credential'],
+            ] : null,
+        ]);
+    }
+
+    public function send(Request $request, string $roomId)
+    {
+        $room = Room::where('public_id', $roomId)->firstOrFail();
+
+        if ($room->closed_at) {
+            return $this->error('This room has been closed by the host.', 410);
+        }
+
+        $this->authorize('view', $room);
+
+        $validated = $request->validate([
+            'to' => 'required|integer',
+            'type' => 'required|in:offer,answer,ice',
+            'data' => 'required|array',
+        ]);
+
+        if ((int) $validated['to'] === (int) $request->user()->id) {
+            return $this->error('Cannot send signal to yourself', 422);
+        }
+
+        $member = $room->members()
+            ->where('user_id', $request->user()->id)
+            ->whereNull('left_at')
+            ->whereNull('banned_at')
+            ->first();
+
+        if (! $member) {
+            return $this->error('You are not a member of this room', 403);
+        }
+
+        $target = $room->members()
+            ->where('user_id', $validated['to'])
+            ->whereNull('left_at')
+            ->whereNull('banned_at')
+            ->first();
+
+        if (! $target) {
+            return $this->error('Target is not an active member of this room', 403);
+        }
+
+        if ($validated['type'] === 'offer' || $validated['type'] === 'answer') {
+            if (! isset($validated['data']['sdp']) || ! is_string($validated['data']['sdp'])) {
+                return $this->error('Invalid SDP payload', 422);
+            }
+        }
+
+        if ($validated['type'] === 'ice') {
+            if (! isset($validated['data']['candidate']) || ! is_string($validated['data']['candidate'])) {
+                return $this->error('Invalid ICE candidate', 422);
+            }
+        }
+
+        $senderId = (int) $request->user()->id;
+        $targetId = (int) $validated['to'];
+        $queueKey = "voice:{$room->public_id}:{$targetId}:{$senderId}";
+
+        $queue = Cache::get($queueKey, []);
+        $queue[] = [
+            'from' => $senderId,
+            'type' => $validated['type'],
+            'data' => $validated['data'],
+            'created_at' => now()->toIso8601String(),
+        ];
+
+        Cache::put($queueKey, $queue, self::QUEUE_TTL);
+
+        SafeBroadcast::toOthers(new VoiceSignalSent($room, $senderId, $targetId, (string) $validated['type']));
+
+        return $this->success(['accepted' => true]);
+    }
+
+    public function receive(Request $request, string $roomId)
+    {
+        $room = Room::where('public_id', $roomId)->firstOrFail();
+
+        if ($room->closed_at) {
+            return $this->error('This room has been closed by the host.', 410);
+        }
+
+        $this->authorize('view', $room);
+
+        $recipientId = (int) $request->user()->id;
+        $peer = $request->has('peer') ? $request->integer('peer') : 0;
+
+        if ($peer > 0) {
+            $queueKey = "voice:{$room->public_id}:{$recipientId}:{$peer}";
+            $queue = Cache::get($queueKey, []);
+            Cache::forget($queueKey);
+
+            $messages = array_values(array_filter(
+                $queue,
+                fn (array $item) => (int) ($item['from'] ?? 0) === $peer,
+            ));
+
+            return $this->success(['messages' => $messages]);
+        }
+
+        $memberIds = $room->members()
+            ->whereNull('left_at')
+            ->whereNull('banned_at')
+            ->pluck('user_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn (int $id) => $id !== $recipientId)
+            ->all();
+
+        $messages = [];
+        foreach ($memberIds as $senderId) {
+            $queueKey = "voice:{$room->public_id}:{$recipientId}:{$senderId}";
+            $queue = Cache::get($queueKey, []);
+            if (! empty($queue)) {
+                Cache::forget($queueKey);
+                array_push($messages, ...$queue);
+            }
+        }
+
+        return $this->success(['messages' => $messages]);
+    }
+}
