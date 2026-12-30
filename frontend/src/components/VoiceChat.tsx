@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Sparkles,
   Volume2,
+  VolumeX,
 } from 'lucide-react'
 import { useWebRTC } from '../context/WebRTCContext'
 import type { NoiseSuppressionMode } from '../lib/audio/noiseSuppression'
@@ -236,19 +237,26 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                     className={`inline-flex items-center gap-1 text-[10px] shrink-0 ${
                       participant.voiceBlocked
                         ? 'text-red-400'
-                        : participant.speaking
-                          ? 'text-emerald-300 font-semibold'
-                          : participant.isSelf && isMuted
-                            ? 'text-red-400'
-                            : participant.connected
-                              ? 'text-emerald-400'
-                              : 'text-slate-500'
+                        : participant.personallyBlocked
+                          ? 'text-amber-300'
+                          : participant.speaking
+                            ? 'text-emerald-300 font-semibold'
+                            : participant.isSelf && isMuted
+                              ? 'text-red-400'
+                              : participant.connected
+                                ? 'text-emerald-400'
+                                : 'text-slate-500'
                     }`}
                   >
                     {participant.voiceBlocked ? (
                       <>
                         <MicOff className="h-3 w-3" aria-hidden="true" />
                         Blocked
+                      </>
+                    ) : participant.personallyBlocked ? (
+                      <>
+                        <VolumeX className="h-3 w-3" aria-hidden="true" />
+                        Blocked (me)
                       </>
                     ) : participant.speaking ? (
                       'Speaking'

@@ -12,6 +12,7 @@ export type VoiceParticipant = {
   isSelf: boolean
   connected: boolean
   voiceBlocked: boolean
+  personallyBlocked?: boolean
   speaking?: boolean
 }
 
@@ -49,6 +50,7 @@ export type WebRTCContextValue = {
   isMuted: boolean
   isDeafened: boolean
   isVoiceBlocked: boolean
+  personallyBlockedUserIds: number[]
   micPermissionDenied: boolean
   voiceUnblockedNotice: string | null
   connectionStatus: VoiceConnectionStatus
@@ -79,6 +81,9 @@ export type WebRTCContextValue = {
   setOutputVolume: (volumePercent: number) => void
   setAudioDuckingEnabled: (enabled: boolean) => void
   setDuckingLevelPercent: (percent: number) => void
+  isPersonallyBlocked: (userId: number) => boolean
+  blockVoiceForMe: (userId: number) => void
+  unblockVoiceForMe: (userId: number) => void
   setNoiseSuppressionMode: (mode: NoiseSuppressionMode) => Promise<void>
   selectInputDevice: (deviceId: string) => Promise<void>
   selectOutputDevice: (deviceId: string) => Promise<void>
@@ -97,6 +102,7 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   isMuted: false,
   isDeafened: false,
   isVoiceBlocked: false,
+  personallyBlockedUserIds: [],
   micPermissionDenied: false,
   voiceUnblockedNotice: null,
   connectionStatus: 'disconnected',
@@ -127,6 +133,9 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   setOutputVolume: () => {},
   setAudioDuckingEnabled: () => {},
   setDuckingLevelPercent: () => {},
+  isPersonallyBlocked: () => false,
+  blockVoiceForMe: () => {},
+  unblockVoiceForMe: () => {},
   setNoiseSuppressionMode: async () => {},
   selectInputDevice: async () => {},
   selectOutputDevice: async () => {},

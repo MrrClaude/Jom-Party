@@ -161,6 +161,53 @@ function saveStoredVoicePrefs(prefs: StoredVoicePrefs): void {
   }
 }
 
+function personalBlockStorageKey(userId: number, roomId: string): string {
+  return `mt_personal_voice_blocks_v1:${userId}:${roomId}`
+}
+
+function loadPersonalVoiceBlocks(userId: number | null, roomId: string): number[] {
+  if (userId === null || !roomId || typeof window === 'undefined' || !window.localStorage) {
+    return []
+  }
+  try {
+    const raw = window.localStorage.getItem(personalBlockStorageKey(userId, roomId))
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const unique = new Set<number>()
+    for (const item of parsed) {
+      const id = Number(item)
+      if (Number.isInteger(id) && id > 0 && id !== userId) {
+        unique.add(id)
+      }
+    }
+    return Array.from(unique).sort((a, b) => a - b)
+  } catch {
+    return []
+  }
+}
+
+function savePersonalVoiceBlocks(
+  userId: number | null,
+  roomId: string,
+  ids: readonly number[],
+): void {
+  if (userId === null || !roomId || typeof window === 'undefined' || !window.localStorage) {
+    return
+  }
+  try {
+    const clean = Array.from(
+      new Set(ids.filter((id) => Number.isInteger(id) && id > 0 && id !== userId)),
+    ).sort((a, b) => a - b)
+    window.localStorage.setItem(
+      personalBlockStorageKey(userId, roomId),
+      JSON.stringify(clean),
+    )
+  } catch {
+    // Ignore storage quota / private-browsing errors
+  }
+}
+
 type AudioElementWithSink = HTMLAudioElement & {
   setSinkId?: (sinkId: string) => Promise<void>
   playsInline?: boolean
@@ -224,6 +271,9 @@ export function WebRTCProvider({
   const [isMuted, setIsMuted] = useState(initialVoiceBlocked)
   const [isDeafened, setIsDeafened] = useState(false)
   const [isVoiceBlocked, setIsVoiceBlocked] = useState(initialVoiceBlocked)
+  const [personallyBlockedUserIds, setPersonallyBlockedUserIds] = useState<
+    number[]
+  >(() => loadPersonalVoiceBlocks(localUserId, roomId))
   const [micPermissionDenied, setMicPermissionDenied] = useState(false)
   const [voiceUnblockedNotice, setVoiceUnblockedNotice] = useState<
     string | null
@@ -288,6 +338,9 @@ export function WebRTCProvider({
   const audioDuckingEnabledRef = useRef(initialPrefs.audioDuckingEnabled)
   const duckingLevelPercentRef = useRef(initialPrefs.duckingLevelPercent)
   const blockedPeersRef = useRef<Set<number>>(new Set(blockedUserIds))
+  const personallyBlockedPeersRef = useRef<Set<number>>(
+    new Set(loadPersonalVoiceBlocks(localUserId, roomId)),
+  )
   const isVoiceBlockedRef = useRef<boolean>(initialVoiceBlocked)
   const micPermissionDeniedRef = useRef<boolean>(false)
   const meterTimerRef = useRef<number | null>(null)
@@ -342,6 +395,7 @@ export function WebRTCProvider({
         if (
           state.speaking &&
           !blockedPeersRef.current.has(peerId) &&
+          !personallyBlockedPeersRef.current.has(peerId) &&
           !deafenedRef.current &&
           pcsRef.current.has(peerId)
         ) {
@@ -737,6 +791,8 @@ export function WebRTCProvider({
           voiceBlocked: p.isSelf
             ? isVoiceBlockedRef.current
             : blockedPeersRef.current.has(pid),
+          personallyBlocked:
+            !p.isSelf && personallyBlockedPeersRef.current.has(pid),
         }
       }),
     )
@@ -1046,8 +1102,15 @@ export function WebRTCProvider({
           remoteAudiosRef.current.set(peerId, audio)
         }
         const remoteStream = event.streams?.[0] ?? new MediaStream([event.track])
+        const isPersonalBlocked = personallyBlockedPeersRef.current.has(peerId)
+        if (isPersonalBlocked) {
+          event.track.enabled = false
+          remoteStream.getAudioTracks().forEach((t) => {
+            t.enabled = false
+          })
+        }
         audio.srcObject = remoteStream
-        audio.muted = deafenedRef.current
+        audio.muted = deafenedRef.current || isPersonalBlocked
         audio.volume = outputVolumeRef.current
         attachRemoteVadAnalyser(peerId, remoteStream)
 
@@ -1191,6 +1254,8 @@ export function WebRTCProvider({
             isSelf: pid === localUserId,
             connected: peerConnected,
             voiceBlocked: Boolean(peer.voice_blocked),
+            personallyBlocked:
+              pid !== localUserId && personallyBlockedPeersRef.current.has(pid),
           }
         }),
       )
@@ -1721,12 +1786,132 @@ export function WebRTCProvider({
     setIsDeafened((prev) => {
       const next = !prev
       deafenedRef.current = next
-      remoteAudiosRef.current.forEach((audio) => {
-        audio.muted = next
+      remoteAudiosRef.current.forEach((audio, peerId) => {
+        audio.muted = next || personallyBlockedPeersRef.current.has(peerId)
       })
       return next
     })
   }, [])
+
+  const applyPersonalBlockToIncomingPeer = useCallback(
+    (peerId: number, blocked: boolean) => {
+      // Never touch the peer's outgoing mic, signaling, or connection — filter ONLY incoming audio on this device
+      const audio = remoteAudiosRef.current.get(peerId)
+      const pc = pcsRef.current.get(peerId)
+      const effectiveBlocked = blocked || blockedPeersRef.current.has(peerId)
+
+      if (pc && typeof pc.getReceivers === 'function') {
+        for (const receiver of pc.getReceivers()) {
+          if (receiver.track && receiver.track.kind === 'audio') {
+            receiver.track.enabled = !effectiveBlocked
+          }
+        }
+      }
+
+      if (audio) {
+        const src = audio.srcObject as MediaStream | null
+        if (src && typeof src.getAudioTracks === 'function') {
+          src.getAudioTracks().forEach((track) => {
+            track.enabled = !effectiveBlocked
+          })
+        }
+        audio.muted = deafenedRef.current || effectiveBlocked
+        if (!effectiveBlocked) {
+          audio.volume = outputVolumeRef.current
+          if (audio.paused) {
+            void audio.play().catch(() => {})
+          }
+        }
+      }
+
+      if (effectiveBlocked) {
+        remoteVadStatesRef.current.set(peerId, createVadChannelState())
+      }
+      syncDuckingState()
+    },
+    [syncDuckingState],
+  )
+
+  const blockVoiceForMe = useCallback(
+    (userId: number) => {
+      const targetId = Number(userId)
+      if (
+        !Number.isInteger(targetId) ||
+        targetId <= 0 ||
+        (localUserId !== null && targetId === localUserId)
+      ) {
+        return
+      }
+      if (!personallyBlockedPeersRef.current.has(targetId)) {
+        personallyBlockedPeersRef.current.add(targetId)
+        const nextIds = Array.from(personallyBlockedPeersRef.current).sort(
+          (a, b) => a - b,
+        )
+        savePersonalVoiceBlocks(localUserId, roomId, nextIds)
+        setPersonallyBlockedUserIds(nextIds)
+      }
+      applyPersonalBlockToIncomingPeer(targetId, true)
+      syncConnectionSummary()
+    },
+    [
+      applyPersonalBlockToIncomingPeer,
+      localUserId,
+      roomId,
+      syncConnectionSummary,
+    ],
+  )
+
+  const unblockVoiceForMe = useCallback(
+    (userId: number) => {
+      const targetId = Number(userId)
+      if (personallyBlockedPeersRef.current.delete(targetId)) {
+        const nextIds = Array.from(personallyBlockedPeersRef.current).sort(
+          (a, b) => a - b,
+        )
+        savePersonalVoiceBlocks(localUserId, roomId, nextIds)
+        setPersonallyBlockedUserIds(nextIds)
+      }
+      applyPersonalBlockToIncomingPeer(targetId, false)
+      syncConnectionSummary()
+    },
+    [
+      applyPersonalBlockToIncomingPeer,
+      localUserId,
+      roomId,
+      syncConnectionSummary,
+    ],
+  )
+
+  const isPersonallyBlocked = useCallback(
+    (userId: number) => personallyBlockedUserIds.includes(Number(userId)),
+    [personallyBlockedUserIds],
+  )
+
+  // Hydrate per-user, per-room personal blocked voice preferences when user or room changes
+  useEffect(() => {
+    let cancelled = false
+    const stored = loadPersonalVoiceBlocks(localUserId, roomId)
+    personallyBlockedPeersRef.current = new Set(stored)
+    queueMicrotask(() => {
+      if (cancelled) return
+      setPersonallyBlockedUserIds(stored)
+      remoteAudiosRef.current.forEach((_audio, peerId) => {
+        applyPersonalBlockToIncomingPeer(
+          peerId,
+          personallyBlockedPeersRef.current.has(peerId),
+        )
+      })
+      syncConnectionSummary()
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    applyPersonalBlockToIncomingPeer,
+    localUserId,
+    roomId,
+    syncConnectionSummary,
+  ])
 
   const setInputVolume = useCallback(
     (volumePercent: number) => {
@@ -1881,8 +2066,9 @@ export function WebRTCProvider({
       await vadCtx.resume().catch(() => {})
     }
     let stillBlocked = false
-    for (const audio of remoteAudiosRef.current.values()) {
-      audio.muted = deafenedRef.current
+    for (const [peerId, audio] of remoteAudiosRef.current.entries()) {
+      audio.muted =
+        deafenedRef.current || personallyBlockedPeersRef.current.has(peerId)
       audio.volume = outputVolumeRef.current
       try {
         await audio.play()
@@ -1923,7 +2109,9 @@ export function WebRTCProvider({
       // 1. Sample remote peers via Web Audio AnalyserNode when running
       remoteVadAnalyzersRef.current.forEach((node, peerId) => {
         const canSpeak =
-          !blockedPeersRef.current.has(peerId) && !deafenedRef.current
+          !blockedPeersRef.current.has(peerId) &&
+          !personallyBlockedPeersRef.current.has(peerId) &&
+          !deafenedRef.current
         if (!canSpeak) {
           remoteVadStatesRef.current.set(peerId, createVadChannelState())
           return
@@ -1946,6 +2134,7 @@ export function WebRTCProvider({
         pcsRef.current.forEach((pc, peerId) => {
           if (
             blockedPeersRef.current.has(peerId) ||
+            personallyBlockedPeersRef.current.has(peerId) ||
             deafenedRef.current ||
             typeof pc.getStats !== 'function'
           ) {
@@ -2051,6 +2240,7 @@ export function WebRTCProvider({
     isMuted,
     isDeafened,
     isVoiceBlocked,
+    personallyBlockedUserIds,
     micPermissionDenied,
     voiceUnblockedNotice,
     connectionStatus,
@@ -2081,6 +2271,9 @@ export function WebRTCProvider({
     setOutputVolume,
     setAudioDuckingEnabled,
     setDuckingLevelPercent,
+    isPersonallyBlocked,
+    blockVoiceForMe,
+    unblockVoiceForMe,
     setNoiseSuppressionMode,
     selectInputDevice,
     selectOutputDevice,

@@ -121,6 +121,101 @@ interface RoomMember {
   voice_blocked_at?: string | null
 }
 
+function PersonalVoiceBlockBadge({ userId }: { userId: number }) {
+  const { isPersonallyBlocked } = useWebRTC()
+  if (!isPersonallyBlocked(userId)) return null
+  return (
+    <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+      <VolumeX className="h-2.5 w-2.5" aria-hidden="true" />
+      Blocked for me
+    </span>
+  )
+}
+
+function PersonalVoiceBlockButton({
+  userId,
+  userName,
+}: {
+  userId: number
+  userName: string
+}) {
+  const { isPersonallyBlocked, blockVoiceForMe, unblockVoiceForMe } = useWebRTC()
+  const blocked = isPersonallyBlocked(userId)
+
+  return blocked ? (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={`Unblock ${userName}'s voice for you only`}
+      aria-label={`Unblock ${userName} for me`}
+      onClick={() => unblockVoiceForMe(userId)}
+      className="h-6 px-2 gap-1 text-[11px] border-amber-500/40 text-amber-200 hover:bg-amber-500/15"
+    >
+      <Volume2 className="h-3 w-3" aria-hidden="true" />
+      Unblock for me
+    </Button>
+  ) : (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      title={`Only blocks ${userName}'s voice for you. Others still hear them.`}
+      aria-label={`Block ${userName} for me`}
+      onClick={() => blockVoiceForMe(userId)}
+      className="h-6 px-2 gap-1 text-[11px] border-slate-700 text-slate-300 hover:border-amber-500/40 hover:text-amber-200"
+    >
+      <VolumeX className="h-3 w-3" aria-hidden="true" />
+      Block for me
+    </Button>
+  )
+}
+
+function PersonallyBlockedList({ members }: { members: RoomMember[] }) {
+  const { personallyBlockedUserIds, unblockVoiceForMe } = useWebRTC()
+  if (personallyBlockedUserIds.length === 0) return null
+
+  const memberNameById = new Map(
+    members.map((m) => [m.user_id, m.user_name ?? `Member #${m.user_id}`]),
+  )
+
+  return (
+    <div
+      aria-label="Voices I blocked"
+      className="mx-1 mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 space-y-2"
+    >
+      <div className="space-y-0.5">
+        <p className="text-[11px] font-semibold text-amber-200">
+          Blocked by me ({personallyBlockedUserIds.length})
+        </p>
+        <p className="text-[10px] text-amber-100/75">
+          Only affects what you hear. Other members can still hear them.
+        </p>
+      </div>
+      <ul className="space-y-1">
+        {personallyBlockedUserIds.map((uid) => {
+          const name = memberNameById.get(uid) ?? `Member #${uid}`
+          return (
+            <li
+              key={uid}
+              className="flex items-center justify-between gap-2 text-xs text-amber-100"
+            >
+              <span className="truncate">{name}</span>
+              <button
+                type="button"
+                onClick={() => unblockVoiceForMe(uid)}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 hover:text-white transition-colors"
+              >
+                Unblock
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
 function formatQualityBadgeLabel(
   metrics: ScreenShareQualityMetrics | undefined,
   videoSize: { width: number; height: number } | null,
@@ -2339,13 +2434,16 @@ export function WatchRoom() {
                                   {member.user_name ?? 'Member'}
                                   {isSelf ? ' (You)' : ''}
                                 </p>
-                                <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                                <p className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
                                   <span>{member.role === 'host' ? 'Host' : 'Member'}</span>
                                   {member.voice_blocked && (
                                     <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-300">
                                       <MicOff className="h-2.5 w-2.5" aria-hidden="true" />
                                       Voice blocked
                                     </span>
+                                  )}
+                                  {!isSelf && (
+                                    <PersonalVoiceBlockBadge userId={member.user_id} />
                                   )}
                                 </p>
                               </div>
@@ -2363,73 +2461,83 @@ export function WatchRoom() {
                             ) : null}
                           </div>
 
-                          {canModerate && (
+                          {!isSelf && !isClosed && (
                             <div className="space-y-1.5 pl-10">
                               <div className="flex flex-wrap gap-1">
-                                {member.voice_blocked ? (
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    isLoading={busyAction === `voice-unblock-${member.user_id}`}
-                                    disabled={busyAction !== null}
-                                    onClick={() => void handleSetVoiceBlocked(member, false)}
-                                    className="h-6 px-2 gap-1 text-[11px] border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15"
-                                  >
-                                    <Mic className="h-3 w-3" aria-hidden="true" />
-                                    Unblock Voice
-                                  </Button>
-                                ) : (
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    disabled={busyAction !== null}
-                                    onClick={() =>
-                                      setConfirmBlockVoiceUserId((prev) =>
-                                        prev === member.user_id ? null : member.user_id,
-                                      )
-                                    }
-                                    className="h-6 px-2 gap-1 text-[11px] border-red-500/40 text-red-300 hover:bg-red-500/15"
-                                  >
-                                    <MicOff className="h-3 w-3" aria-hidden="true" />
-                                    Block Voice
-                                  </Button>
+                                <PersonalVoiceBlockButton
+                                  userId={member.user_id}
+                                  userName={member.user_name ?? 'Member'}
+                                />
+                                {canModerate && (
+                                  <>
+                                    {member.voice_blocked ? (
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        isLoading={busyAction === `voice-unblock-${member.user_id}`}
+                                        disabled={busyAction !== null}
+                                        onClick={() => void handleSetVoiceBlocked(member, false)}
+                                        className="h-6 px-2 gap-1 text-[11px] border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15"
+                                      >
+                                        <Mic className="h-3 w-3" aria-hidden="true" />
+                                        Unblock Voice
+                                      </Button>
+                                    ) : (
+                                      <Button
+                                        variant="outline"
+                                        size="sm"
+                                        disabled={busyAction !== null}
+                                        onClick={() =>
+                                          setConfirmBlockVoiceUserId((prev) =>
+                                            prev === member.user_id ? null : member.user_id,
+                                          )
+                                        }
+                                        className="h-6 px-2 gap-1 text-[11px] border-red-500/40 text-red-300 hover:bg-red-500/15"
+                                      >
+                                        <MicOff className="h-3 w-3" aria-hidden="true" />
+                                        Block Voice
+                                      </Button>
+                                    )}
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      isLoading={busyAction === `transfer-${member.user_id}`}
+                                      disabled={busyAction !== null}
+                                      onClick={() => void handleTransferHost(member)}
+                                      className="h-6 px-2 gap-1 text-[11px]"
+                                    >
+                                      <Crown className="h-3 w-3 text-amber-400" aria-hidden="true" />
+                                      Make host
+                                    </Button>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      isLoading={busyAction === `kick-${member.user_id}`}
+                                      disabled={busyAction !== null}
+                                      onClick={() => void handleKick(member)}
+                                      className="h-6 px-2 gap-1 text-[11px]"
+                                    >
+                                      <UserMinus className="h-3 w-3" aria-hidden="true" />
+                                      Kick
+                                    </Button>
+                                    <Button
+                                      variant="danger"
+                                      size="sm"
+                                      isLoading={busyAction === `ban-${member.user_id}`}
+                                      disabled={busyAction !== null}
+                                      onClick={() => void handleBan(member)}
+                                      className="h-6 px-2 gap-1 text-[11px]"
+                                    >
+                                      <Ban className="h-3 w-3" aria-hidden="true" />
+                                      Ban
+                                    </Button>
+                                  </>
                                 )}
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  isLoading={busyAction === `transfer-${member.user_id}`}
-                                  disabled={busyAction !== null}
-                                  onClick={() => void handleTransferHost(member)}
-                                  className="h-6 px-2 gap-1 text-[11px]"
-                                >
-                                  <Crown className="h-3 w-3 text-amber-400" aria-hidden="true" />
-                                  Make host
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  isLoading={busyAction === `kick-${member.user_id}`}
-                                  disabled={busyAction !== null}
-                                  onClick={() => void handleKick(member)}
-                                  className="h-6 px-2 gap-1 text-[11px]"
-                                >
-                                  <UserMinus className="h-3 w-3" aria-hidden="true" />
-                                  Kick
-                                </Button>
-                                <Button
-                                  variant="danger"
-                                  size="sm"
-                                  isLoading={busyAction === `ban-${member.user_id}`}
-                                  disabled={busyAction !== null}
-                                  onClick={() => void handleBan(member)}
-                                  className="h-6 px-2 gap-1 text-[11px]"
-                                >
-                                  <Ban className="h-3 w-3" aria-hidden="true" />
-                                  Ban
-                                </Button>
                               </div>
 
-                              {confirmBlockVoiceUserId === member.user_id && !member.voice_blocked && (
+                              {canModerate &&
+                                confirmBlockVoiceUserId === member.user_id &&
+                                !member.voice_blocked && (
                                 <div className="rounded-lg border border-red-900/60 bg-red-950/35 p-2 space-y-1.5">
                                   <p className="text-[11px] text-red-200">
                                     Disable {member.user_name ?? 'this member'}&rsquo;s microphone? They will stay connected and still hear everyone.
@@ -2464,6 +2572,7 @@ export function WatchRoom() {
                     })}
                   </ul>
                 )}
+                {!isClosed && <PersonallyBlockedList members={members} />}
               </section>
 
               {/* 3. Discord-style Guest Control (only relevant for native synced playback, hidden during screen share) */}
