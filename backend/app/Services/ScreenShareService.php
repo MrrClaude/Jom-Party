@@ -187,17 +187,21 @@ class ScreenShareService
         }
 
         $queueKey = $this->queueKey($room->public_id, $targetUserId, (int) $sender->id);
-        $queue = Cache::get($queueKey, []);
-        $queue[] = [
-            'from' => (int) $sender->id,
-            'type' => $type,
-            'data' => $data,
-            'created_at' => now()->toIso8601String(),
-        ];
+        $senderId = (int) $sender->id;
 
-        Cache::put($queueKey, $queue, self::QUEUE_TTL);
+        Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey, $senderId, $type, $data): void {
+            $queue = Cache::get($queueKey, []);
+            $queue[] = [
+                'from' => $senderId,
+                'type' => $type,
+                'data' => $data,
+                'created_at' => now()->toIso8601String(),
+            ];
 
-        SafeBroadcast::toOthers(new ScreenShareSignalSent($room, (int) $sender->id, $targetUserId, $type));
+            Cache::put($queueKey, $queue, self::QUEUE_TTL);
+        });
+
+        SafeBroadcast::toOthers(new ScreenShareSignalSent($room, $senderId, $targetUserId, $type));
     }
 
     /**
@@ -207,8 +211,12 @@ class ScreenShareService
     {
         if ($peerId !== null && $peerId > 0) {
             $queueKey = $this->queueKey($room->public_id, (int) $recipient->id, $peerId);
-            $queue = Cache::get($queueKey, []);
-            Cache::forget($queueKey);
+            $queue = Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey): array {
+                $items = Cache::get($queueKey, []);
+                Cache::forget($queueKey);
+
+                return is_array($items) ? $items : [];
+            });
 
             return array_values(array_filter(
                 $queue,
@@ -227,9 +235,15 @@ class ScreenShareService
         $messages = [];
         foreach ($memberIds as $senderId) {
             $queueKey = $this->queueKey($room->public_id, (int) $recipient->id, $senderId);
-            $queue = Cache::get($queueKey, []);
+            $queue = Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey): array {
+                $items = Cache::get($queueKey, []);
+                if (! empty($items)) {
+                    Cache::forget($queueKey);
+                }
+
+                return is_array($items) ? $items : [];
+            });
             if (! empty($queue)) {
-                Cache::forget($queueKey);
                 array_push($messages, ...$queue);
             }
         }

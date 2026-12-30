@@ -106,15 +106,17 @@ class VoiceSignalingController extends ApiController
         $targetId = (int) $validated['to'];
         $queueKey = "voice:{$room->public_id}:{$targetId}:{$senderId}";
 
-        $queue = Cache::get($queueKey, []);
-        $queue[] = [
-            'from' => $senderId,
-            'type' => $validated['type'],
-            'data' => $validated['data'],
-            'created_at' => now()->toIso8601String(),
-        ];
+        Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey, $senderId, $validated): void {
+            $queue = Cache::get($queueKey, []);
+            $queue[] = [
+                'from' => $senderId,
+                'type' => $validated['type'],
+                'data' => $validated['data'],
+                'created_at' => now()->toIso8601String(),
+            ];
 
-        Cache::put($queueKey, $queue, self::QUEUE_TTL);
+            Cache::put($queueKey, $queue, self::QUEUE_TTL);
+        });
 
         SafeBroadcast::toOthers(new VoiceSignalSent($room, $senderId, $targetId, (string) $validated['type']));
 
@@ -136,8 +138,12 @@ class VoiceSignalingController extends ApiController
 
         if ($peer > 0) {
             $queueKey = "voice:{$room->public_id}:{$recipientId}:{$peer}";
-            $queue = Cache::get($queueKey, []);
-            Cache::forget($queueKey);
+            $queue = Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey): array {
+                $items = Cache::get($queueKey, []);
+                Cache::forget($queueKey);
+
+                return is_array($items) ? $items : [];
+            });
 
             $messages = array_values(array_filter(
                 $queue,
@@ -158,9 +164,15 @@ class VoiceSignalingController extends ApiController
         $messages = [];
         foreach ($memberIds as $senderId) {
             $queueKey = "voice:{$room->public_id}:{$recipientId}:{$senderId}";
-            $queue = Cache::get($queueKey, []);
+            $queue = Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey): array {
+                $items = Cache::get($queueKey, []);
+                if (! empty($items)) {
+                    Cache::forget($queueKey);
+                }
+
+                return is_array($items) ? $items : [];
+            });
             if (! empty($queue)) {
-                Cache::forget($queueKey);
                 array_push($messages, ...$queue);
             }
         }

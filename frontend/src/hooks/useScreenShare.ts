@@ -546,49 +546,59 @@ export function useScreenShare({
     }
 
     let active = true
+    let inFlight = false
+    let pollAgain = false
 
     const pollHostSignals = async () => {
+      if (inFlight) {
+        pollAgain = true
+        return
+      }
+      inFlight = true
       try {
-        const res = await request<{ data: { messages: SignalMessage[] } }>(
-          `/rooms/${roomId}/screen-share/signaling`,
-        )
-        if (!active) return
+        do {
+          pollAgain = false
+          const res = await request<{ data: { messages: SignalMessage[] } }>(
+            `/rooms/${roomId}/screen-share/signaling`,
+          )
+          if (!active) return
 
-        for (const msg of res.data?.messages ?? []) {
-          const pc = hostPeersRef.current.get(msg.from)
-          if (!pc) continue
+          for (const msg of res.data?.messages ?? []) {
+            const pc = hostPeersRef.current.get(msg.from)
+            if (!pc) continue
 
-          if (msg.type === 'answer' && msg.data.sdp) {
-            if (pc.signalingState === 'have-local-offer') {
-              await pc.setRemoteDescription(
-                new RTCSessionDescription({
+            if (msg.type === 'answer' && msg.data.sdp) {
+              if (pc.signalingState === 'have-local-offer') {
+                await pc.setRemoteDescription({
                   type: 'answer',
                   sdp: msg.data.sdp,
-                }),
-              )
-              const queued = hostPendingIceRef.current.get(msg.from) ?? []
-              hostPendingIceRef.current.delete(msg.from)
-              for (const candidate of queued) {
-                await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {})
+                })
+                const queued = hostPendingIceRef.current.get(msg.from) ?? []
+                hostPendingIceRef.current.delete(msg.from)
+                for (const candidate of queued) {
+                  await pc.addIceCandidate(candidate).catch(() => {})
+                }
+              }
+            } else if (msg.type === 'ice' && msg.data.candidate) {
+              const candidateInit: RTCIceCandidateInit = {
+                candidate: msg.data.candidate,
+                sdpMid: msg.data.sdpMid ?? undefined,
+                sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
+              }
+              if (pc.remoteDescription) {
+                await pc.addIceCandidate(candidateInit).catch(() => {})
+              } else {
+                const existing = hostPendingIceRef.current.get(msg.from) ?? []
+                existing.push(candidateInit)
+                hostPendingIceRef.current.set(msg.from, existing)
               }
             }
-          } else if (msg.type === 'ice' && msg.data.candidate) {
-            const candidateInit: RTCIceCandidateInit = {
-              candidate: msg.data.candidate,
-              sdpMid: msg.data.sdpMid ?? undefined,
-              sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
-            }
-            if (pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch(() => {})
-            } else {
-              const existing = hostPendingIceRef.current.get(msg.from) ?? []
-              existing.push(candidateInit)
-              hostPendingIceRef.current.set(msg.from, existing)
-            }
           }
-        }
+        } while (pollAgain && active)
       } catch {
         // Ignore transient polling errors
+      } finally {
+        inFlight = false
       }
     }
 
@@ -707,33 +717,46 @@ export function useScreenShare({
       }
     }
 
-    const pollViewerSignals = async () => {
-      try {
-        const res = await request<{ data: { messages: SignalMessage[] } }>(
-          `/rooms/${roomId}/screen-share/signaling?peer=${screenSharingBroadcasterId}`,
-        )
-        if (!active) return
+    let inFlight = false
+    let pollAgain = false
 
-        for (const msg of res.data?.messages ?? []) {
-          if (msg.type === 'offer') {
-            setStatus('connecting')
-            await handleOffer(msg)
-          } else if (msg.type === 'ice' && msg.data.candidate) {
-            const candidateInit: RTCIceCandidateInit = {
-              candidate: msg.data.candidate,
-              sdpMid: msg.data.sdpMid ?? undefined,
-              sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
-            }
-            const pc = viewerPcRef.current
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(candidateInit)).catch(() => {})
-            } else {
-              viewerPendingIceRef.current.push(candidateInit)
+    const pollViewerSignals = async () => {
+      if (inFlight) {
+        pollAgain = true
+        return
+      }
+      inFlight = true
+      try {
+        do {
+          pollAgain = false
+          const res = await request<{ data: { messages: SignalMessage[] } }>(
+            `/rooms/${roomId}/screen-share/signaling?peer=${screenSharingBroadcasterId}`,
+          )
+          if (!active) return
+
+          for (const msg of res.data?.messages ?? []) {
+            if (msg.type === 'offer') {
+              setStatus('connecting')
+              await handleOffer(msg)
+            } else if (msg.type === 'ice' && msg.data.candidate) {
+              const candidateInit: RTCIceCandidateInit = {
+                candidate: msg.data.candidate,
+                sdpMid: msg.data.sdpMid ?? undefined,
+                sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
+              }
+              const pc = viewerPcRef.current
+              if (pc && pc.remoteDescription) {
+                await pc.addIceCandidate(candidateInit).catch(() => {})
+              } else {
+                viewerPendingIceRef.current.push(candidateInit)
+              }
             }
           }
-        }
+        } while (pollAgain && active)
       } catch {
         // Ignore transient polling errors
+      } finally {
+        inFlight = false
       }
     }
 

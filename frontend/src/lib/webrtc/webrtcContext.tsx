@@ -51,6 +51,7 @@ interface WebRTCProviderProps {
 
 type AudioElementWithSink = HTMLAudioElement & {
   setSinkId?: (sinkId: string) => Promise<void>
+  playsInline?: boolean
 }
 
 const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
@@ -114,7 +115,8 @@ export function WebRTCProvider({
   const [audioBlocked, setAudioBlocked] = useState(false)
 
   const rawMicStreamRef = useRef<MediaStream | null>(null)
-  const localStreamRef = useRef<MediaStream | null>(null)
+  const processedMicStreamRef = useRef<MediaStream | null>(null)
+  const activeOutgoingStreamRef = useRef<MediaStream | null>(null)
   const pcsRef = useRef<Map<number, RTCPeerConnection>>(new Map())
   const offerSentAtRef = useRef<Map<number, number>>(new Map())
   const pendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
@@ -130,6 +132,8 @@ export function WebRTCProvider({
   const outputVolumeRef = useRef(1)
   const selectedInputIdRef = useRef('default')
   const selectedOutputIdRef = useRef('default')
+  const pollingInFlightRef = useRef(false)
+  const pollAgainRef = useRef(false)
   const pollSignalsRef = useRef<(() => Promise<void>) | null>(null)
 
   useEffect(() => {
@@ -150,6 +154,10 @@ export function WebRTCProvider({
       meterTimerRef.current = null
     }
     gainNodeRef.current = null
+    if (processedMicStreamRef.current) {
+      processedMicStreamRef.current.getTracks().forEach((t) => t.stop())
+      processedMicStreamRef.current = null
+    }
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {})
       audioCtxRef.current = null
@@ -157,76 +165,125 @@ export function WebRTCProvider({
     setMicLevel(0)
   }, [])
 
-  /**
-   * Build Web Audio GainNode + AnalyserNode pipeline so Input Volume (0%-200%)
-   * directly scales the audio sent to room peers and drives the live mic meter.
-   */
-  const buildProcessedMicStream = useCallback(
-    (rawStream: MediaStream): MediaStream => {
-      stopAudioPipeline()
-      if (typeof window === 'undefined') {
-        return rawStream
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null
+    if (audioCtxRef.current) {
+      if (audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {})
       }
+      return audioCtxRef.current
+    }
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext
+    if (!AudioContextCtor) return null
 
-      const AudioContextCtor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext
-      if (!AudioContextCtor) {
-        return rawStream
+    try {
+      const ctx = new AudioContextCtor()
+      audioCtxRef.current = ctx
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {})
       }
+      return ctx
+    } catch {
+      return null
+    }
+  }, [])
 
-      try {
-        const ctx = new AudioContextCtor()
-        audioCtxRef.current = ctx
-        if (ctx.state === 'suspended') {
-          void ctx.resume().catch(() => {})
-        }
-
-        const source = ctx.createMediaStreamSource(rawStream)
-        const gainNode = ctx.createGain()
-        gainNode.gain.value = inputVolumeRef.current
-        gainNodeRef.current = gainNode
-
-        const analyser = ctx.createAnalyser()
-        analyser.fftSize = 256
-
-        source.connect(gainNode)
-        gainNode.connect(analyser)
-
-        let outgoingStream: MediaStream = rawStream
-        if (typeof ctx.createMediaStreamDestination === 'function') {
-          const dest = ctx.createMediaStreamDestination()
-          gainNode.connect(dest)
-          outgoingStream = dest.stream
-        }
-
-        const data = new Uint8Array(analyser.frequencyBinCount)
-        meterTimerRef.current = window.setInterval(() => {
-          if (!joinedRef.current || mutedRef.current) {
-            setMicLevel(0)
-            return
+  const replaceOutgoingAudioTrackOnPeers = useCallback(
+    async (track: MediaStreamTrack | undefined) => {
+      if (!track) return
+      track.enabled = !mutedRef.current
+      await Promise.all(
+        Array.from(pcsRef.current.values()).map(async (pc) => {
+          const sender = pc
+            .getSenders()
+            .find((s) => s.track?.kind === 'audio')
+          if (sender && typeof sender.replaceTrack === 'function') {
+            await sender.replaceTrack(track).catch(() => {})
           }
-          analyser.getByteTimeDomainData(data)
-          let sum = 0
-          for (let i = 0; i < data.length; i += 1) {
-            const normalized = (data[i] - 128) / 128
-            sum += normalized * normalized
-          }
-          const rms = Math.sqrt(sum / data.length)
-          setMicLevel(Math.min(100, Math.round(rms * 350)))
-        }, 120)
-
-        outgoingStream.getAudioTracks().forEach((track) => {
-          track.enabled = !mutedRef.current
-        })
-
-        return outgoingStream
-      } catch {
-        return rawStream
-      }
+        }),
+      )
     },
-    [stopAudioPipeline],
+    [],
+  )
+
+  /**
+   * Attaches the live mic meter (AnalyserNode) and optional GainNode destination.
+   * At 100% default volume we transmit the raw native mic stream directly so iOS Safari
+   * and Android Chrome can never silence outgoing audio due to a suspended AudioContext.
+   */
+  const setupMicPipeline = useCallback(
+    (rawStream: MediaStream): MediaStream => {
+      if (meterTimerRef.current !== null) {
+        window.clearInterval(meterTimerRef.current)
+        meterTimerRef.current = null
+      }
+      gainNodeRef.current = null
+      if (processedMicStreamRef.current) {
+        processedMicStreamRef.current.getTracks().forEach((t) => t.stop())
+        processedMicStreamRef.current = null
+      }
+
+      const ctx = ensureAudioContext()
+      if (ctx) {
+        try {
+          const source = ctx.createMediaStreamSource(rawStream)
+          const gainNode = ctx.createGain()
+          gainNode.gain.value = inputVolumeRef.current
+          gainNodeRef.current = gainNode
+
+          const analyser = ctx.createAnalyser()
+          analyser.fftSize = 256
+
+          source.connect(gainNode)
+          gainNode.connect(analyser)
+
+          if (typeof ctx.createMediaStreamDestination === 'function') {
+            const dest = ctx.createMediaStreamDestination()
+            gainNode.connect(dest)
+            processedMicStreamRef.current = dest.stream
+          }
+
+          const data = new Uint8Array(analyser.frequencyBinCount)
+          meterTimerRef.current = window.setInterval(() => {
+            if (!joinedRef.current || mutedRef.current) {
+              setMicLevel(0)
+              return
+            }
+            analyser.getByteTimeDomainData(data)
+            let sum = 0
+            for (let i = 0; i < data.length; i += 1) {
+              const normalized = (data[i] - 128) / 128
+              sum += normalized * normalized
+            }
+            const rms = Math.sqrt(sum / data.length)
+            setMicLevel(Math.min(100, Math.round(rms * 350)))
+          }, 120)
+        } catch {
+          // Non-fatal: continue with raw mic stream
+        }
+      }
+
+      const useGainTrack =
+        Math.abs(inputVolumeRef.current - 1) > 0.01 &&
+        Boolean(processedMicStreamRef.current) &&
+        audioCtxRef.current?.state === 'running'
+
+      const outgoing =
+        useGainTrack && processedMicStreamRef.current
+          ? processedMicStreamRef.current
+          : rawStream
+
+      outgoing.getAudioTracks().forEach((track) => {
+        track.enabled = !mutedRef.current
+      })
+
+      activeOutgoingStreamRef.current = outgoing
+      return outgoing
+    },
+    [ensureAudioContext],
   )
 
   const refreshAudioDevices = useCallback(async () => {
@@ -337,15 +394,14 @@ export function WebRTCProvider({
     })
     remoteAudiosRef.current.clear()
 
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => track.stop())
-      localStreamRef.current = null
-    }
+    activeOutgoingStreamRef.current = null
     if (rawMicStreamRef.current) {
       rawMicStreamRef.current.getTracks().forEach((track) => track.stop())
       rawMicStreamRef.current = null
     }
 
+    pollingInFlightRef.current = false
+    pollAgainRef.current = false
     joinedRef.current = false
     setJoined(false)
     setIsConnected(false)
@@ -401,7 +457,7 @@ export function WebRTCProvider({
       const existing = pcsRef.current.get(peerId)
       if (existing) return existing
 
-      const stream = localStreamRef.current
+      const stream = activeOutgoingStreamRef.current ?? rawMicStreamRef.current
       if (!stream) return null
 
       const pc = new RTCPeerConnection({
@@ -431,10 +487,16 @@ export function WebRTCProvider({
         if (!audio) {
           audio = document.createElement('audio') as AudioElementWithSink
           audio.autoplay = true
+          audio.playsInline = true
           audio.setAttribute('playsinline', 'true')
           audio.setAttribute('webkit-playsinline', 'true')
           audio.dataset.voicePeer = String(peerId)
-          audio.style.display = 'none'
+          // Avoid display:none so mobile Safari never suppresses audio playback
+          audio.style.position = 'fixed'
+          audio.style.width = '1px'
+          audio.style.height = '1px'
+          audio.style.opacity = '0'
+          audio.style.pointerEvents = 'none'
           document.body.appendChild(audio)
           remoteAudiosRef.current.set(peerId, audio)
         }
@@ -502,8 +564,13 @@ export function WebRTCProvider({
             type: offer.type,
           })
         }
-      } catch {
+      } catch (err) {
         offerSentAtRef.current.delete(peerId)
+        setError(
+          err instanceof Error
+            ? `Voice offer failed: ${err.message}`
+            : 'Could not start voice connection.',
+        )
       }
     },
     [cleanupPeer, getOrCreatePeer, sendSignal],
@@ -580,97 +647,112 @@ export function WebRTCProvider({
   const pollSignals = useCallback(async () => {
     if (!roomId || !joinedRef.current || localUserId === null) return
 
+    // Serialize signal processing so bursts of Reverb nudges never race and close a peer mid-handshake
+    if (pollingInFlightRef.current) {
+      pollAgainRef.current = true
+      return
+    }
+
+    pollingInFlightRef.current = true
     try {
-      const res = await request<{ data: { messages: VoiceSignalMessage[] } }>(
-        `/rooms/${roomId}/voice/signaling`,
-      )
+      do {
+        pollAgainRef.current = false
+        const res = await request<{ data: { messages: VoiceSignalMessage[] } }>(
+          `/rooms/${roomId}/voice/signaling`,
+        )
 
-      for (const msg of res.data?.messages ?? []) {
-        const fromId = Number(msg.from)
-        if (!fromId || fromId === localUserId) continue
+        for (const msg of res.data?.messages ?? []) {
+          const fromId = Number(msg.from)
+          if (!fromId || fromId === localUserId) continue
 
-        if (msg.type === 'offer' && msg.data.sdp) {
-          const existing = pcsRef.current.get(fromId)
-          const isPolite = localUserId < fromId
-          const sentAt = offerSentAtRef.current.get(fromId) ?? 0
-          const isFreshGlare =
-            Boolean(existing) &&
-            existing?.signalingState === 'have-local-offer' &&
-            Date.now() - sentAt < GLARE_WINDOW_MS
+          if (msg.type === 'offer' && msg.data.sdp) {
+            const existing = pcsRef.current.get(fromId)
+            const isPolite = localUserId < fromId
+            const sentAt = offerSentAtRef.current.get(fromId) ?? 0
+            const isFreshGlare =
+              Boolean(existing) &&
+              existing?.signalingState === 'have-local-offer' &&
+              Date.now() - sentAt < GLARE_WINDOW_MS
 
-          if (isFreshGlare && !isPolite) {
-            continue
-          }
-
-          if (existing) {
-            cleanupPeer(fromId)
-          }
-
-          const pc = getOrCreatePeer(fromId)
-          if (!pc) continue
-
-          try {
-            await pc.setRemoteDescription(
-              new RTCSessionDescription({ type: 'offer', sdp: msg.data.sdp }),
-            )
-            const queued = pendingIceRef.current.get(fromId) ?? []
-            pendingIceRef.current.delete(fromId)
-            for (const candidate of queued) {
-              await pc
-                .addIceCandidate(new RTCIceCandidate(candidate))
-                .catch(() => {})
+            if (isFreshGlare && !isPolite) {
+              continue
             }
 
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            if (answer.sdp) {
-              await sendSignal(fromId, 'answer', {
-                sdp: answer.sdp,
-                type: answer.type,
-              })
+            if (existing) {
+              cleanupPeer(fromId)
             }
-          } catch {
-            // Safe to retry on next cycle
-          }
-        } else if (msg.type === 'answer' && msg.data.sdp) {
-          const pc = pcsRef.current.get(fromId)
-          if (pc && pc.signalingState === 'have-local-offer') {
+
+            const pc = getOrCreatePeer(fromId)
+            if (!pc) continue
+
             try {
-              await pc.setRemoteDescription(
-                new RTCSessionDescription({
-                  type: 'answer',
-                  sdp: msg.data.sdp,
-                }),
-              )
+              await pc.setRemoteDescription({
+                type: 'offer',
+                sdp: msg.data.sdp,
+              })
               const queued = pendingIceRef.current.get(fromId) ?? []
               pendingIceRef.current.delete(fromId)
               for (const candidate of queued) {
-                await pc
-                  .addIceCandidate(new RTCIceCandidate(candidate))
-                  .catch(() => {})
+                await pc.addIceCandidate(candidate).catch(() => {})
               }
-            } catch {}
-          }
-        } else if (msg.type === 'ice' && msg.data.candidate) {
-          const candidateInit: RTCIceCandidateInit = {
-            candidate: msg.data.candidate,
-            sdpMid: msg.data.sdpMid ?? undefined,
-            sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
-          }
-          const pc = pcsRef.current.get(fromId)
-          if (pc && pc.remoteDescription) {
-            await pc
-              .addIceCandidate(new RTCIceCandidate(candidateInit))
-              .catch(() => {})
-          } else {
-            const existing = pendingIceRef.current.get(fromId) ?? []
-            existing.push(candidateInit)
-            pendingIceRef.current.set(fromId, existing)
+
+              const answer = await pc.createAnswer()
+              await pc.setLocalDescription(answer)
+              if (answer.sdp) {
+                await sendSignal(fromId, 'answer', {
+                  sdp: answer.sdp,
+                  type: answer.type,
+                })
+              }
+            } catch (err) {
+              setError(
+                err instanceof Error
+                  ? `Voice answer failed: ${err.message}`
+                  : 'Could not answer voice call.',
+              )
+            }
+          } else if (msg.type === 'answer' && msg.data.sdp) {
+            const pc = pcsRef.current.get(fromId)
+            if (pc && pc.signalingState === 'have-local-offer') {
+              try {
+                await pc.setRemoteDescription({
+                  type: 'answer',
+                  sdp: msg.data.sdp,
+                })
+                const queued = pendingIceRef.current.get(fromId) ?? []
+                pendingIceRef.current.delete(fromId)
+                for (const candidate of queued) {
+                  await pc.addIceCandidate(candidate).catch(() => {})
+                }
+              } catch (err) {
+                setError(
+                  err instanceof Error
+                    ? `Voice handshake failed: ${err.message}`
+                    : 'Voice handshake failed.',
+                )
+              }
+            }
+          } else if (msg.type === 'ice' && msg.data.candidate) {
+            const candidateInit: RTCIceCandidateInit = {
+              candidate: msg.data.candidate,
+              sdpMid: msg.data.sdpMid ?? undefined,
+              sdpMLineIndex: msg.data.sdpMLineIndex ?? undefined,
+            }
+            const pc = pcsRef.current.get(fromId)
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(candidateInit).catch(() => {})
+            } else {
+              const existing = pendingIceRef.current.get(fromId) ?? []
+              existing.push(candidateInit)
+              pendingIceRef.current.set(fromId, existing)
+            }
           }
         }
-      }
+      } while (pollAgainRef.current && joinedRef.current)
     } catch {
-      // Ignore transient polling failures
+      // Ignore transient network polling errors
+    } finally {
+      pollingInFlightRef.current = false
     }
   }, [cleanupPeer, getOrCreatePeer, localUserId, roomId, sendSignal])
 
@@ -706,14 +788,15 @@ export function WebRTCProvider({
       return
     }
 
+    // Unlock AudioContext synchronously inside user click/tap gesture (critical for iOS Safari)
+    ensureAudioContext()
     setConnectionStatus('connecting')
 
     try {
       const rawStream = await captureMicStream(selectedInputIdRef.current)
       rawMicStreamRef.current = rawStream
 
-      const processedStream = buildProcessedMicStream(rawStream)
-      localStreamRef.current = processedStream
+      setupMicPipeline(rawStream)
 
       joinedRef.current = true
       setJoined(true)
@@ -757,9 +840,9 @@ export function WebRTCProvider({
       setConnectionStatus('error')
     }
   }, [
-    buildProcessedMicStream,
     captureMicStream,
     cleanupAll,
+    ensureAudioContext,
     initiateOfferToPeer,
     isClosed,
     isSupported,
@@ -768,6 +851,7 @@ export function WebRTCProvider({
     refreshAudioDevices,
     refreshPeersAndConnect,
     roomId,
+    setupMicPipeline,
   ])
 
   const leaveVoice = useCallback(() => {
@@ -783,10 +867,13 @@ export function WebRTCProvider({
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const next = !prev
-      localStreamRef.current?.getAudioTracks().forEach((track) => {
+      activeOutgoingStreamRef.current?.getAudioTracks().forEach((track) => {
         track.enabled = !next
       })
       rawMicStreamRef.current?.getAudioTracks().forEach((track) => {
+        track.enabled = !next
+      })
+      processedMicStreamRef.current?.getAudioTracks().forEach((track) => {
         track.enabled = !next
       })
       return next
@@ -804,18 +891,40 @@ export function WebRTCProvider({
     })
   }, [])
 
-  const setInputVolume = useCallback((volumePercent: number) => {
-    const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)))
-    const gainValue = clamped / 100
-    inputVolumeRef.current = gainValue
-    setInputVolumeState(clamped)
+  const setInputVolume = useCallback(
+    (volumePercent: number) => {
+      const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)))
+      const gainValue = clamped / 100
+      inputVolumeRef.current = gainValue
+      setInputVolumeState(clamped)
 
-    const gainNode = gainNodeRef.current
-    const ctx = audioCtxRef.current
-    if (gainNode && ctx) {
-      gainNode.gain.setTargetAtTime(gainValue, ctx.currentTime, 0.02)
-    }
-  }, [])
+      const ctx = audioCtxRef.current
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {})
+      }
+
+      const gainNode = gainNodeRef.current
+      if (gainNode && ctx) {
+        gainNode.gain.setTargetAtTime(gainValue, ctx.currentTime, 0.02)
+      }
+
+      if (!joinedRef.current) return
+
+      // Switch between direct raw mic track (at 100%) and GainNode-scaled track (when != 100%)
+      const wantsGainTrack =
+        Math.abs(gainValue - 1) > 0.01 && Boolean(processedMicStreamRef.current)
+      const targetStream =
+        wantsGainTrack && processedMicStreamRef.current
+          ? processedMicStreamRef.current
+          : rawMicStreamRef.current
+
+      if (targetStream && targetStream !== activeOutgoingStreamRef.current) {
+        activeOutgoingStreamRef.current = targetStream
+        void replaceOutgoingAudioTrackOnPeers(targetStream.getAudioTracks()[0])
+      }
+    },
+    [replaceOutgoingAudioTrackOnPeers],
+  )
 
   const setOutputVolume = useCallback((volumePercent: number) => {
     const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)))
@@ -838,37 +947,24 @@ export function WebRTCProvider({
       try {
         const newRawStream = await captureMicStream(deviceId)
         const oldRaw = rawMicStreamRef.current
-        const oldProcessed = localStreamRef.current
 
         rawMicStreamRef.current = newRawStream
-        const newProcessed = buildProcessedMicStream(newRawStream)
-        localStreamRef.current = newProcessed
+        const newOutgoing = setupMicPipeline(newRawStream)
 
-        const newTrack = newProcessed.getAudioTracks()[0]
-        if (newTrack) {
-          newTrack.enabled = !mutedRef.current
-          await Promise.all(
-            Array.from(pcsRef.current.values()).map(async (pc) => {
-              const sender = pc
-                .getSenders()
-                .find((s) => s.track?.kind === 'audio')
-              if (sender && typeof sender.replaceTrack === 'function') {
-                await sender.replaceTrack(newTrack).catch(() => {})
-              }
-            }),
-          )
-        }
+        await replaceOutgoingAudioTrackOnPeers(newOutgoing.getAudioTracks()[0])
 
-        if (oldProcessed && oldProcessed !== oldRaw) {
-          oldProcessed.getTracks().forEach((t) => t.stop())
-        }
         oldRaw?.getTracks().forEach((t) => t.stop())
         setError(null)
       } catch {
         setError('Could not switch microphone. Check device permissions.')
       }
     },
-    [buildProcessedMicStream, captureMicStream, isSupported],
+    [
+      captureMicStream,
+      isSupported,
+      replaceOutgoingAudioTrackOnPeers,
+      setupMicPipeline,
+    ],
   )
 
   const selectOutputDevice = useCallback(async (deviceId: string) => {
