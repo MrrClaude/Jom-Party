@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, request } from '../../api/client'
 import {
+  DEFAULT_AUDIO_DIAGNOSTICS,
   WebRTCContext,
   type AudioDeviceOption,
   type VoiceConnectionStatus,
@@ -8,6 +9,13 @@ import {
   type WebRTCContextValue,
 } from '../../context/WebRTCContext'
 import { useAuth } from '../../hooks/useAuth'
+import {
+  buildMicConstraintsForMode,
+  createNoiseSuppressionSession,
+  type AudioDiagnostics,
+  type NoiseSuppressionMode,
+  type NoiseSuppressionSession,
+} from '../audio/noiseSuppression'
 
 interface TurnConfig {
   urls: string[]
@@ -117,20 +125,24 @@ export function WebRTCProvider({
   const [outputDevices, setOutputDevices] = useState<AudioDeviceOption[]>([])
   const [selectedInputId, setSelectedInputId] = useState('default')
   const [selectedOutputId, setSelectedOutputId] = useState('default')
+  const [noiseSuppressionMode, setNoiseSuppressionModeState] =
+    useState<NoiseSuppressionMode>('auto')
+  const [audioDiagnostics, setAudioDiagnostics] = useState<AudioDiagnostics>(
+    DEFAULT_AUDIO_DIAGNOSTICS,
+  )
   const [connectionStatus, setConnectionStatus] =
     useState<VoiceConnectionStatus>('disconnected')
   const [error, setError] = useState<string | null>(null)
   const [audioBlocked, setAudioBlocked] = useState(false)
 
   const rawMicStreamRef = useRef<MediaStream | null>(null)
-  const processedMicStreamRef = useRef<MediaStream | null>(null)
+  const denoiserSessionRef = useRef<NoiseSuppressionSession | null>(null)
+  const denoiserGenerationRef = useRef(0)
   const activeOutgoingStreamRef = useRef<MediaStream | null>(null)
   const pcsRef = useRef<Map<number, RTCPeerConnection>>(new Map())
   const offerSentAtRef = useRef<Map<number, number>>(new Map())
   const pendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
   const remoteAudiosRef = useRef<Map<number, AudioElementWithSink>>(new Map())
-  const audioCtxRef = useRef<AudioContext | null>(null)
-  const gainNodeRef = useRef<GainNode | null>(null)
   const meterTimerRef = useRef<number | null>(null)
   const turnRef = useRef<TurnConfig | null>(null)
   const deafenedRef = useRef(false)
@@ -140,9 +152,13 @@ export function WebRTCProvider({
   const outputVolumeRef = useRef(1)
   const selectedInputIdRef = useRef('default')
   const selectedOutputIdRef = useRef('default')
+  const noiseModeRef = useRef<NoiseSuppressionMode>('auto')
   const pollingInFlightRef = useRef(false)
   const pollAgainRef = useRef(false)
   const pollSignalsRef = useRef<(() => Promise<void>) | null>(null)
+  const initDenoiserRef = useRef<
+    ((rawStream: MediaStream, mode: NoiseSuppressionMode) => Promise<void>) | null
+  >(null)
 
   useEffect(() => {
     deafenedRef.current = isDeafened
@@ -156,48 +172,46 @@ export function WebRTCProvider({
     mutedRef.current = isMuted
   }, [isMuted])
 
-  const stopAudioPipeline = useCallback(() => {
+  const stopMeter = useCallback(() => {
     if (meterTimerRef.current !== null) {
       window.clearInterval(meterTimerRef.current)
       meterTimerRef.current = null
     }
-    gainNodeRef.current = null
-    if (processedMicStreamRef.current) {
-      processedMicStreamRef.current.getTracks().forEach((t) => t.stop())
-      processedMicStreamRef.current = null
-    }
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {})
-      audioCtxRef.current = null
-    }
     setMicLevel(0)
   }, [])
 
-  const ensureAudioContext = useCallback((): AudioContext | null => {
-    if (typeof window === 'undefined') return null
-    if (audioCtxRef.current) {
-      if (audioCtxRef.current.state === 'suspended') {
-        void audioCtxRef.current.resume().catch(() => {})
-      }
-      return audioCtxRef.current
-    }
-    const AudioContextCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext
-    if (!AudioContextCtor) return null
+  const startMeterFromAnalyser = useCallback(
+    (analyser: AnalyserNode | null) => {
+      stopMeter()
+      if (!analyser) return
 
-    try {
-      const ctx = new AudioContextCtor()
-      audioCtxRef.current = ctx
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {})
-      }
-      return ctx
-    } catch {
-      return null
+      const data = new Uint8Array(analyser.frequencyBinCount)
+      meterTimerRef.current = window.setInterval(() => {
+        if (!joinedRef.current || mutedRef.current) {
+          setMicLevel(0)
+          return
+        }
+        analyser.getByteTimeDomainData(data)
+        let sum = 0
+        for (let i = 0; i < data.length; i += 1) {
+          const normalized = (data[i] - 128) / 128
+          sum += normalized * normalized
+        }
+        const rms = Math.sqrt(sum / data.length)
+        setMicLevel(Math.min(100, Math.round(rms * 350)))
+      }, 120)
+    },
+    [stopMeter],
+  )
+
+  const disposeDenoiser = useCallback(() => {
+    denoiserGenerationRef.current += 1
+    stopMeter()
+    if (denoiserSessionRef.current) {
+      denoiserSessionRef.current.dispose()
+      denoiserSessionRef.current = null
     }
-  }, [])
+  }, [stopMeter])
 
   const replaceOutgoingAudioTrackOnPeers = useCallback(
     async (track: MediaStreamTrack | undefined) => {
@@ -218,81 +232,94 @@ export function WebRTCProvider({
   )
 
   /**
-   * Attaches the live mic meter (AnalyserNode) and optional GainNode destination.
-   * At 100% default volume we transmit the raw native mic stream directly so iOS Safari
-   * and Android Chrome can never silence outgoing audio due to a suspended AudioContext.
+   * Lazy-initialize DeepFilterNet3 -> DTLN -> Browser noise suppression on an
+   * active microphone stream and seamlessly hot-swap the track on all peers.
    */
-  const setupMicPipeline = useCallback(
-    (rawStream: MediaStream): MediaStream => {
-      if (meterTimerRef.current !== null) {
-        window.clearInterval(meterTimerRef.current)
-        meterTimerRef.current = null
+  const initDenoiserForStream = useCallback(
+    async (rawStream: MediaStream, mode: NoiseSuppressionMode) => {
+      const generation = denoiserGenerationRef.current + 1
+      denoiserGenerationRef.current = generation
+
+      // Dispose previous denoiser session cleanly before creating a new one
+      stopMeter()
+      if (denoiserSessionRef.current) {
+        denoiserSessionRef.current.dispose()
+        denoiserSessionRef.current = null
       }
-      gainNodeRef.current = null
-      if (processedMicStreamRef.current) {
-        processedMicStreamRef.current.getTracks().forEach((t) => t.stop())
-        processedMicStreamRef.current = null
+
+      const rawTrack = rawStream.getAudioTracks()[0]
+      // Adjust raw mic constraints so echoCancellation stays ON and browser NS only runs when needed (no double NS)
+      if (rawTrack && typeof rawTrack.applyConstraints === 'function') {
+        const constraints = buildMicConstraintsForMode(mode)
+        await rawTrack
+          .applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: constraints.noiseSuppression,
+            autoGainControl: constraints.autoGainControl,
+          })
+          .catch(() => {})
       }
 
-      const ctx = ensureAudioContext()
-      if (ctx) {
-        try {
-          const source = ctx.createMediaStreamSource(rawStream)
-          const gainNode = ctx.createGain()
-          gainNode.gain.value = inputVolumeRef.current
-          gainNodeRef.current = gainNode
-
-          const analyser = ctx.createAnalyser()
-          analyser.fftSize = 256
-
-          source.connect(gainNode)
-          gainNode.connect(analyser)
-
-          if (typeof ctx.createMediaStreamDestination === 'function') {
-            const dest = ctx.createMediaStreamDestination()
-            gainNode.connect(dest)
-            processedMicStreamRef.current = dest.stream
+      const session = await createNoiseSuppressionSession({
+        mode,
+        rawStream,
+        initialGain: inputVolumeRef.current,
+        onDiagnosticsChange: (diag) => {
+          if (denoiserGenerationRef.current === generation) {
+            setAudioDiagnostics(diag)
           }
-
-          const data = new Uint8Array(analyser.frequencyBinCount)
-          meterTimerRef.current = window.setInterval(() => {
-            if (!joinedRef.current || mutedRef.current) {
-              setMicLevel(0)
-              return
-            }
-            analyser.getByteTimeDomainData(data)
-            let sum = 0
-            for (let i = 0; i < data.length; i += 1) {
-              const normalized = (data[i] - 128) / 128
-              sum += normalized * normalized
-            }
-            const rms = Math.sqrt(sum / data.length)
-            setMicLevel(Math.min(100, Math.round(rms * 350)))
-          }, 120)
-        } catch {
-          // Non-fatal: continue with raw mic stream
-        }
-      }
-
-      const useGainTrack =
-        Math.abs(inputVolumeRef.current - 1) > 0.01 &&
-        Boolean(processedMicStreamRef.current) &&
-        audioCtxRef.current?.state === 'running'
-
-      const outgoing =
-        useGainTrack && processedMicStreamRef.current
-          ? processedMicStreamRef.current
-          : rawStream
-
-      outgoing.getAudioTracks().forEach((track) => {
-        track.enabled = !mutedRef.current
+        },
+        onOverload: () => {
+          // If DeepFilterNet3 overloads a low-power Android device in Auto mode, auto-fallback to DTLN
+          if (
+            denoiserGenerationRef.current === generation &&
+            noiseModeRef.current === 'auto' &&
+            joinedRef.current &&
+            rawMicStreamRef.current
+          ) {
+            void initDenoiserRef.current?.(rawMicStreamRef.current, 'dtln')
+          }
+        },
       })
 
-      activeOutgoingStreamRef.current = outgoing
-      return outgoing
+      // Discard if user left voice or switched mic/mode while model was loading
+      if (denoiserGenerationRef.current !== generation || !joinedRef.current) {
+        session.dispose()
+        return
+      }
+
+      denoiserSessionRef.current = session
+
+      // If AI mode fell back to browser-native NS, ensure browser NS is enabled on the raw mic track
+      if (
+        session.activeEngine === 'browser' &&
+        rawTrack &&
+        typeof rawTrack.applyConstraints === 'function'
+      ) {
+        await rawTrack
+          .applyConstraints({
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          })
+          .catch(() => {})
+      }
+
+      const outgoingStream = session.outputStream
+      outgoingStream.getAudioTracks().forEach((track) => {
+        track.enabled = !mutedRef.current
+      })
+      activeOutgoingStreamRef.current = outgoingStream
+
+      startMeterFromAnalyser(session.analyserNode)
+      await replaceOutgoingAudioTrackOnPeers(outgoingStream.getAudioTracks()[0])
     },
-    [ensureAudioContext],
+    [replaceOutgoingAudioTrackOnPeers, startMeterFromAnalyser, stopMeter],
   )
+
+  useEffect(() => {
+    initDenoiserRef.current = initDenoiserForStream
+  }, [initDenoiserForStream])
 
   const refreshAudioDevices = useCallback(async () => {
     if (
@@ -385,7 +412,7 @@ export function WebRTCProvider({
   }, [])
 
   const cleanupAll = useCallback(() => {
-    stopAudioPipeline()
+    disposeDenoiser()
     pcsRef.current.forEach((pc) => {
       try {
         pc.close()
@@ -419,7 +446,11 @@ export function WebRTCProvider({
     setAudioBlocked(false)
     setConnectionStatus('disconnected')
     setParticipants([])
-  }, [stopAudioPipeline])
+    setAudioDiagnostics({
+      ...DEFAULT_AUDIO_DIAGNOSTICS,
+      mode: noiseModeRef.current,
+    })
+  }, [disposeDenoiser])
 
   const syncConnectionSummary = useCallback(() => {
     const connectedIds = new Set<number>()
@@ -499,7 +530,6 @@ export function WebRTCProvider({
           audio.setAttribute('playsinline', 'true')
           audio.setAttribute('webkit-playsinline', 'true')
           audio.dataset.voicePeer = String(peerId)
-          // Avoid display:none so mobile Safari never suppresses audio playback
           audio.style.position = 'fixed'
           audio.style.width = '1px'
           audio.style.height = '1px'
@@ -655,7 +685,6 @@ export function WebRTCProvider({
   const pollSignals = useCallback(async () => {
     if (!roomId || !joinedRef.current || localUserId === null) return
 
-    // Serialize signal processing so bursts of Reverb nudges never race and close a peer mid-handshake
     if (pollingInFlightRef.current) {
       pollAgainRef.current = true
       return
@@ -768,21 +797,16 @@ export function WebRTCProvider({
     pollSignalsRef.current = pollSignals
   }, [pollSignals])
 
-  const captureMicStream = useCallback(async (deviceId: string) => {
-    const audioConstraints: MediaTrackConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      ...(deviceId && deviceId !== 'default'
-        ? { deviceId: { exact: deviceId } }
-        : {}),
-    }
-
-    return navigator.mediaDevices.getUserMedia({
-      audio: audioConstraints,
-      video: false,
-    })
-  }, [])
+  const captureMicStream = useCallback(
+    async (deviceId: string, mode: NoiseSuppressionMode) => {
+      const audioConstraints = buildMicConstraintsForMode(mode, deviceId)
+      return navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: false,
+      })
+    },
+    [],
+  )
 
   const joinVoice = useCallback(async () => {
     if (!roomId || isClosed || localUserId === null) return
@@ -796,15 +820,17 @@ export function WebRTCProvider({
       return
     }
 
-    // Unlock AudioContext synchronously inside user click/tap gesture (critical for iOS Safari)
-    ensureAudioContext()
     setConnectionStatus('connecting')
 
     try {
-      const rawStream = await captureMicStream(selectedInputIdRef.current)
+      const currentMode = noiseModeRef.current
+      const rawStream = await captureMicStream(
+        selectedInputIdRef.current,
+        currentMode,
+      )
       rawMicStreamRef.current = rawStream
-
-      setupMicPipeline(rawStream)
+      // Publish raw stream immediately so voice connects with zero wait while AI model lazy-loads
+      activeOutgoingStreamRef.current = rawStream
 
       joinedRef.current = true
       setJoined(true)
@@ -815,6 +841,10 @@ export function WebRTCProvider({
       setConnectionStatus('connecting')
 
       void refreshAudioDevices()
+
+      // Lazy-load & attach DeepFilterNet3 (with DTLN/browser fallback) in background
+      void initDenoiserForStream(rawStream, currentMode)
+
       await refreshPeersAndConnect()
       await pollSignals()
 
@@ -835,7 +865,9 @@ export function WebRTCProvider({
       cleanupAll()
       const domName = err instanceof DOMException ? err.name : ''
       if (domName === 'NotAllowedError' || domName === 'PermissionDeniedError') {
-        setError('Microphone permission was denied. Allow mic access to join voice chat.')
+        setError(
+          'Microphone permission was denied. Allow mic access to join voice chat.',
+        )
       } else if (domName === 'NotFoundError') {
         setError('No microphone was found on this device.')
       } else {
@@ -850,7 +882,7 @@ export function WebRTCProvider({
   }, [
     captureMicStream,
     cleanupAll,
-    ensureAudioContext,
+    initDenoiserForStream,
     initiateOfferToPeer,
     isClosed,
     isSupported,
@@ -859,7 +891,6 @@ export function WebRTCProvider({
     refreshAudioDevices,
     refreshPeersAndConnect,
     roomId,
-    setupMicPipeline,
   ])
 
   const leaveVoice = useCallback(() => {
@@ -881,9 +912,11 @@ export function WebRTCProvider({
       rawMicStreamRef.current?.getAudioTracks().forEach((track) => {
         track.enabled = !next
       })
-      processedMicStreamRef.current?.getAudioTracks().forEach((track) => {
-        track.enabled = !next
-      })
+      denoiserSessionRef.current?.outputStream
+        .getAudioTracks()
+        .forEach((track) => {
+          track.enabled = !next
+        })
       return next
     })
   }, [])
@@ -906,32 +939,22 @@ export function WebRTCProvider({
       inputVolumeRef.current = gainValue
       setInputVolumeState(clamped)
 
-      const ctx = audioCtxRef.current
-      if (ctx && ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {})
-      }
+      const session = denoiserSessionRef.current
+      if (!session) return
 
-      const gainNode = gainNodeRef.current
-      if (gainNode && ctx) {
-        gainNode.gain.setTargetAtTime(gainValue, ctx.currentTime, 0.02)
-      }
+      session.setInputGain(gainValue)
 
-      if (!joinedRef.current) return
-
-      // Switch between direct raw mic track (at 100%) and GainNode-scaled track (when != 100%)
-      const wantsGainTrack =
-        Math.abs(gainValue - 1) > 0.01 && Boolean(processedMicStreamRef.current)
-      const targetStream =
-        wantsGainTrack && processedMicStreamRef.current
-          ? processedMicStreamRef.current
-          : rawMicStreamRef.current
-
-      if (targetStream && targetStream !== activeOutgoingStreamRef.current) {
-        activeOutgoingStreamRef.current = targetStream
-        void replaceOutgoingAudioTrackOnPeers(targetStream.getAudioTracks()[0])
+      // In passthrough modes (browser/off), rebuild session if user moves away from 100% so GainNode output connects
+      if (
+        (session.activeEngine === 'browser' || session.activeEngine === 'off') &&
+        Math.abs(gainValue - 1) > 0.01 &&
+        session.outputStream === rawMicStreamRef.current &&
+        rawMicStreamRef.current
+      ) {
+        void initDenoiserForStream(rawMicStreamRef.current, noiseModeRef.current)
       }
     },
-    [replaceOutgoingAudioTrackOnPeers],
+    [initDenoiserForStream],
   )
 
   const setOutputVolume = useCallback((volumePercent: number) => {
@@ -945,6 +968,19 @@ export function WebRTCProvider({
     })
   }, [])
 
+  const setNoiseSuppressionMode = useCallback(
+    async (mode: NoiseSuppressionMode) => {
+      noiseModeRef.current = mode
+      setNoiseSuppressionModeState(mode)
+      setAudioDiagnostics((prev) => ({ ...prev, mode }))
+
+      if (!joinedRef.current || !rawMicStreamRef.current) return
+
+      await initDenoiserForStream(rawMicStreamRef.current, mode)
+    },
+    [initDenoiserForStream],
+  )
+
   const selectInputDevice = useCallback(
     async (deviceId: string) => {
       selectedInputIdRef.current = deviceId
@@ -953,13 +989,16 @@ export function WebRTCProvider({
       if (!joinedRef.current || !isSupported) return
 
       try {
-        const newRawStream = await captureMicStream(deviceId)
+        const newRawStream = await captureMicStream(
+          deviceId,
+          noiseModeRef.current,
+        )
         const oldRaw = rawMicStreamRef.current
-
         rawMicStreamRef.current = newRawStream
-        const newOutgoing = setupMicPipeline(newRawStream)
+        activeOutgoingStreamRef.current = newRawStream
 
-        await replaceOutgoingAudioTrackOnPeers(newOutgoing.getAudioTracks()[0])
+        await replaceOutgoingAudioTrackOnPeers(newRawStream.getAudioTracks()[0])
+        await initDenoiserForStream(newRawStream, noiseModeRef.current)
 
         oldRaw?.getTracks().forEach((t) => t.stop())
         setError(null)
@@ -969,9 +1008,9 @@ export function WebRTCProvider({
     },
     [
       captureMicStream,
+      initDenoiserForStream,
       isSupported,
       replaceOutgoingAudioTrackOnPeers,
-      setupMicPipeline,
     ],
   )
 
@@ -989,8 +1028,9 @@ export function WebRTCProvider({
   }, [])
 
   const unlockAudio = useCallback(async () => {
-    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-      await audioCtxRef.current.resume().catch(() => {})
+    const ctx = denoiserSessionRef.current?.audioContext
+    if (ctx && ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {})
     }
     let stillBlocked = false
     for (const audio of remoteAudiosRef.current.values()) {
@@ -1057,6 +1097,8 @@ export function WebRTCProvider({
     selectedInputId,
     selectedOutputId,
     supportsOutputDeviceSelection,
+    noiseSuppressionMode,
+    audioDiagnostics,
     error,
     audioBlocked,
     isSupported,
@@ -1064,6 +1106,7 @@ export function WebRTCProvider({
     toggleDeafen,
     setInputVolume,
     setOutputVolume,
+    setNoiseSuppressionMode,
     selectInputDevice,
     selectOutputDevice,
     refreshAudioDevices,

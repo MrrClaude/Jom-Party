@@ -1,4 +1,8 @@
 import { createContext, useContext } from 'react'
+import type {
+  AudioDiagnostics,
+  NoiseSuppressionMode,
+} from '../lib/audio/noiseSuppression'
 
 export type VoiceParticipant = {
   id: string
@@ -21,6 +25,21 @@ export type VoiceConnectionStatus =
   | 'reconnecting'
   | 'error'
 
+export const DEFAULT_AUDIO_DIAGNOSTICS: AudioDiagnostics = {
+  mode: 'auto',
+  activeEngine: 'browser',
+  status: 'idle',
+  sampleRate: null,
+  loadTimeMs: null,
+  estimatedLatencyMs: null,
+  medianCpuLoad: null,
+  p95CpuLoad: null,
+  maxCpuLoad: null,
+  slowFrames: 0,
+  overloaded: false,
+  fallbackReason: null,
+}
+
 export type WebRTCContextValue = {
   participants: VoiceParticipant[]
   isConnected: boolean
@@ -37,6 +56,8 @@ export type WebRTCContextValue = {
   selectedInputId: string
   selectedOutputId: string
   supportsOutputDeviceSelection: boolean
+  noiseSuppressionMode: NoiseSuppressionMode
+  audioDiagnostics: AudioDiagnostics
   error: string | null
   audioBlocked: boolean
   isSupported: boolean
@@ -44,6 +65,7 @@ export type WebRTCContextValue = {
   toggleDeafen: () => void
   setInputVolume: (volumePercent: number) => void
   setOutputVolume: (volumePercent: number) => void
+  setNoiseSuppressionMode: (mode: NoiseSuppressionMode) => Promise<void>
   selectInputDevice: (deviceId: string) => Promise<void>
   selectOutputDevice: (deviceId: string) => Promise<void>
   refreshAudioDevices: () => Promise<void>
@@ -69,6 +91,8 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   selectedInputId: 'default',
   selectedOutputId: 'default',
   supportsOutputDeviceSelection: false,
+  noiseSuppressionMode: 'auto',
+  audioDiagnostics: DEFAULT_AUDIO_DIAGNOSTICS,
   error: null,
   audioBlocked: false,
   isSupported: false,
@@ -76,6 +100,7 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   toggleDeafen: () => {},
   setInputVolume: () => {},
   setOutputVolume: () => {},
+  setNoiseSuppressionMode: async () => {},
   selectInputDevice: async () => {},
   selectOutputDevice: async () => {},
   refreshAudioDevices: async () => {},

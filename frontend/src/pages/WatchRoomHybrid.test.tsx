@@ -102,12 +102,18 @@ describe('WatchRoom lightweight hybrid architecture', () => {
     expect(screen.getByRole('heading', { name: /voice chat/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /join voice/i })).toBeInTheDocument()
 
-    // Discord-style Input & Output volume popovers open and update sliders cleanly
+    // Discord-style Input & Output volume + AI Noise Suppression popovers
     fireEvent.click(screen.getByRole('button', { name: /input volume settings/i }))
     const inputSlider = screen.getByRole('slider', { name: /^input volume$/i }) as HTMLInputElement
     expect(inputSlider).toBeInTheDocument()
     fireEvent.change(inputSlider, { target: { value: '150' } })
     expect(screen.getByText('150%')).toBeInTheDocument()
+
+    // Default AI noise suppression mode is Auto and lazy-loaded until voice joins
+    expect(screen.getByRole('radio', { name: /^auto$/i })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByText(/loads when voice starts/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: /^dtln$/i }))
+    expect(screen.getByRole('radio', { name: /^dtln$/i })).toHaveAttribute('aria-checked', 'true')
 
     fireEvent.click(screen.getByRole('button', { name: /output volume settings/i }))
     const outputSlider = screen.getByRole('slider', { name: /^output volume$/i }) as HTMLInputElement

@@ -9,12 +9,39 @@ import {
   PhoneCall,
   PhoneOff,
   RefreshCw,
+  Sparkles,
   Volume2,
 } from 'lucide-react'
 import { useWebRTC } from '../context/WebRTCContext'
+import type { NoiseSuppressionMode } from '../lib/audio/noiseSuppression'
 import { Alert } from './ui/Alert'
 import { Avatar } from './ui/Avatar'
 import { Button } from './ui/Button'
+
+const NOISE_MODE_OPTIONS: Array<{
+  value: NoiseSuppressionMode
+  label: string
+  hint: string
+}> = [
+  { value: 'auto', label: 'Auto', hint: 'DeepFilterNet3 → DTLN fallback' },
+  { value: 'deepfilternet3', label: 'DFNet3', hint: '48 kHz studio clarity' },
+  { value: 'dtln', label: 'DTLN', hint: '16 kHz lightweight (mobile)' },
+  { value: 'browser', label: 'Browser', hint: 'Built-in WebRTC filter' },
+  { value: 'off', label: 'Off', hint: 'Echo cancel only' },
+]
+
+function formatEngineLabel(engine: string): string {
+  switch (engine) {
+    case 'deepfilternet3':
+      return 'DeepFilterNet3'
+    case 'dtln':
+      return 'DTLN'
+    case 'browser':
+      return 'Browser NS'
+    default:
+      return 'Off'
+  }
+}
 
 interface VoiceChatProps {
   isClosed?: boolean
@@ -37,6 +64,7 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
     connectionStatus,
     joined,
     micLevel,
+    audioDiagnostics,
     error,
     audioBlocked,
     isSupported,
@@ -109,7 +137,12 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
           <div className="px-2 space-y-1">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span>{isMuted ? 'Mic muted' : 'Mic input'}</span>
-              <span>{isMuted ? '0%' : `${micLevel}%`}</span>
+              <span className="inline-flex items-center gap-1 text-[10px] text-purple-300">
+                <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                {audioDiagnostics.status === 'loading'
+                  ? 'Loading AI...'
+                  : formatEngineLabel(audioDiagnostics.activeEngine)}
+              </span>
             </div>
             <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
               <div
@@ -218,11 +251,14 @@ export function VoiceUserDock({
     selectedInputId,
     selectedOutputId,
     supportsOutputDeviceSelection,
+    noiseSuppressionMode,
+    audioDiagnostics,
     isSupported,
     toggleMute,
     toggleDeafen,
     setInputVolume,
     setOutputVolume,
+    setNoiseSuppressionMode,
     selectInputDevice,
     selectOutputDevice,
     refreshAudioDevices,
@@ -292,6 +328,94 @@ export function VoiceUserDock({
               onChange={(e) => setInputVolume(Number(e.target.value))}
               className="w-full accent-indigo-500 cursor-pointer"
             />
+          </div>
+
+          {/* AI Noise Suppression Mode Selector & Audio Diagnostics */}
+          <div className="border-t border-slate-800 pt-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <Sparkles className="h-3 w-3 text-purple-400" aria-hidden="true" />
+                Noise Suppression
+              </span>
+              <span className="text-[10px] font-medium text-emerald-300">
+                {!joined
+                  ? `${noiseSuppressionMode.toUpperCase()} (lazy)`
+                  : audioDiagnostics.status === 'loading'
+                    ? 'Loading...'
+                    : formatEngineLabel(audioDiagnostics.activeEngine)}
+              </span>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Noise suppression mode"
+              className="grid grid-cols-3 gap-1"
+            >
+              {NOISE_MODE_OPTIONS.map((opt) => {
+                const active = noiseSuppressionMode === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    title={opt.hint}
+                    onClick={() => void setNoiseSuppressionMode(opt.value)}
+                    className={`rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-indigo-500 text-white'
+                        : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="rounded-lg bg-[#111218] px-2.5 py-2 text-[10px] text-slate-400 space-y-1">
+              <div className="flex items-center justify-between">
+                <span>Engine</span>
+                <span className="text-slate-200 font-medium">
+                  {joined
+                    ? `${formatEngineLabel(audioDiagnostics.activeEngine)}${audioDiagnostics.sampleRate ? ` · ${Math.round(audioDiagnostics.sampleRate / 1000)} kHz` : ''}`
+                    : 'Loads when voice starts'}
+                </span>
+              </div>
+              {joined && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span>Latency / Load</span>
+                    <span className="font-mono text-slate-200">
+                      {audioDiagnostics.estimatedLatencyMs !== null
+                        ? `~${audioDiagnostics.estimatedLatencyMs} ms`
+                        : '—'}
+                      {audioDiagnostics.loadTimeMs !== null
+                        ? ` · ${audioDiagnostics.loadTimeMs} ms`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>Worklet CPU</span>
+                    <span className="font-mono text-slate-200">
+                      {audioDiagnostics.medianCpuLoad !== null
+                        ? `${Math.round(audioDiagnostics.medianCpuLoad * 100)}% med / ${Math.round((audioDiagnostics.p95CpuLoad ?? 0) * 100)}% p95`
+                        : audioDiagnostics.activeEngine === 'deepfilternet3'
+                          ? 'Measuring...'
+                          : 'Low'}
+                    </span>
+                  </div>
+                </>
+              )}
+              <p className="text-[10px] text-slate-500">
+                Echo cancellation ON · Single-stage filter (no double NS)
+              </p>
+              {audioDiagnostics.fallbackReason && (
+                <p className="text-[10px] text-amber-300">
+                  {audioDiagnostics.fallbackReason}
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="border-t border-slate-800 pt-2.5 space-y-1.5">
