@@ -19,10 +19,12 @@ export type VoiceConnectionStatus =
 export type WebRTCContextValue = {
   participants: VoiceParticipant[]
   isConnected: boolean
+  connectedPeerCount: number
   isMuted: boolean
   isDeafened: boolean
   connectionStatus: VoiceConnectionStatus
   joined: boolean
+  micLevel: number
   error: string | null
   audioBlocked: boolean
   isSupported: boolean
@@ -37,10 +39,12 @@ export type WebRTCContextValue = {
 export const WebRTCContext = createContext<WebRTCContextValue>({
   participants: [],
   isConnected: false,
+  connectedPeerCount: 0,
   isMuted: false,
   isDeafened: false,
   connectionStatus: 'disconnected',
   joined: false,
+  micLevel: 0,
   error: null,
   audioBlocked: false,
   isSupported: false,

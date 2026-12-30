@@ -53,6 +53,9 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ]
 
+const GLARE_WINDOW_MS = 4000
+const STALE_OFFER_RETRY_MS = 10000
+
 function buildIceServers(turn: TurnConfig | null): RTCIceServer[] {
   if (!turn || !turn.urls?.length) {
     return DEFAULT_STUN_SERVERS
@@ -87,7 +90,9 @@ export function WebRTCProvider({
   const [isMuted, setIsMuted] = useState(false)
   const [isDeafened, setIsDeafened] = useState(false)
   const [isConnected, setIsConnected] = useState(false)
+  const [connectedPeerCount, setConnectedPeerCount] = useState(0)
   const [joined, setJoined] = useState(false)
+  const [micLevel, setMicLevel] = useState(0)
   const [connectionStatus, setConnectionStatus] =
     useState<VoiceConnectionStatus>('disconnected')
   const [error, setError] = useState<string | null>(null)
@@ -95,11 +100,15 @@ export function WebRTCProvider({
 
   const localStreamRef = useRef<MediaStream | null>(null)
   const pcsRef = useRef<Map<number, RTCPeerConnection>>(new Map())
+  const offerSentAtRef = useRef<Map<number, number>>(new Map())
   const pendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
   const remoteAudiosRef = useRef<Map<number, HTMLAudioElement>>(new Map())
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const meterTimerRef = useRef<number | null>(null)
   const turnRef = useRef<TurnConfig | null>(null)
   const deafenedRef = useRef(false)
   const joinedRef = useRef(false)
+  const mutedRef = useRef(false)
   const pollSignalsRef = useRef<(() => Promise<void>) | null>(null)
 
   useEffect(() => {
@@ -110,6 +119,65 @@ export function WebRTCProvider({
     joinedRef.current = joined
   }, [joined])
 
+  useEffect(() => {
+    mutedRef.current = isMuted
+  }, [isMuted])
+
+  const stopMicMeter = useCallback(() => {
+    if (meterTimerRef.current !== null) {
+      window.clearInterval(meterTimerRef.current)
+      meterTimerRef.current = null
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {})
+      audioCtxRef.current = null
+    }
+    setMicLevel(0)
+  }, [])
+
+  const startMicMeter = useCallback(
+    (stream: MediaStream) => {
+      stopMicMeter()
+      if (typeof window === 'undefined') return
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext
+      if (!AudioContextCtor) return
+
+      try {
+        const ctx = new AudioContextCtor()
+        audioCtxRef.current = ctx
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {})
+        }
+        const source = ctx.createMediaStreamSource(stream)
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 256
+        source.connect(analyser)
+
+        const data = new Uint8Array(analyser.frequencyBinCount)
+        meterTimerRef.current = window.setInterval(() => {
+          if (!joinedRef.current || mutedRef.current) {
+            setMicLevel(0)
+            return
+          }
+          analyser.getByteTimeDomainData(data)
+          let sum = 0
+          for (let i = 0; i < data.length; i += 1) {
+            const normalized = (data[i] - 128) / 128
+            sum += normalized * normalized
+          }
+          const rms = Math.sqrt(sum / data.length)
+          setMicLevel(Math.min(100, Math.round(rms * 350)))
+        }, 120)
+      } catch {
+        // Non-fatal if AudioContext is unavailable
+      }
+    },
+    [stopMicMeter],
+  )
+
   const cleanupPeer = useCallback((peerId: number) => {
     const pc = pcsRef.current.get(peerId)
     if (pc) {
@@ -118,6 +186,7 @@ export function WebRTCProvider({
       } catch {}
       pcsRef.current.delete(peerId)
     }
+    offerSentAtRef.current.delete(peerId)
     pendingIceRef.current.delete(peerId)
 
     const audio = remoteAudiosRef.current.get(peerId)
@@ -130,12 +199,14 @@ export function WebRTCProvider({
   }, [])
 
   const cleanupAll = useCallback(() => {
+    stopMicMeter()
     pcsRef.current.forEach((pc) => {
       try {
         pc.close()
       } catch {}
     })
     pcsRef.current.clear()
+    offerSentAtRef.current.clear()
     pendingIceRef.current.clear()
 
     remoteAudiosRef.current.forEach((audio) => {
@@ -153,20 +224,26 @@ export function WebRTCProvider({
     joinedRef.current = false
     setJoined(false)
     setIsConnected(false)
+    setConnectedPeerCount(0)
     setIsMuted(false)
     setIsDeafened(false)
     setAudioBlocked(false)
     setConnectionStatus('disconnected')
     setParticipants([])
-  }, [])
+  }, [stopMicMeter])
 
   const syncConnectionSummary = useCallback(() => {
     const connectedIds = new Set<number>()
     pcsRef.current.forEach((pc, peerId) => {
-      if (pc.connectionState === 'connected') {
+      if (
+        pc.connectionState === 'connected' ||
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed'
+      ) {
         connectedIds.add(peerId)
       }
     })
+    setConnectedPeerCount(connectedIds.size)
     setParticipants((prev) =>
       prev.map((p) => ({
         ...p,
@@ -174,8 +251,8 @@ export function WebRTCProvider({
       })),
     )
     if (joinedRef.current) {
-      setIsConnected(true)
-      setConnectionStatus('connected')
+      setIsConnected(connectedIds.size > 0)
+      setConnectionStatus(connectedIds.size > 0 ? 'connected' : 'connecting')
     }
   }, [])
 
@@ -230,6 +307,8 @@ export function WebRTCProvider({
           audio = document.createElement('audio')
           audio.autoplay = true
           audio.setAttribute('playsinline', 'true')
+          audio.setAttribute('webkit-playsinline', 'true')
+          audio.volume = 1
           audio.dataset.voicePeer = String(peerId)
           audio.style.display = 'none'
           document.body.appendChild(audio)
@@ -238,6 +317,7 @@ export function WebRTCProvider({
         const remoteStream = event.streams?.[0] ?? new MediaStream([event.track])
         audio.srcObject = remoteStream
         audio.muted = deafenedRef.current
+        audio.volume = 1
         const playPromise = audio.play()
         if (playPromise && typeof playPromise.catch === 'function') {
           playPromise.catch(() => {
@@ -247,9 +327,20 @@ export function WebRTCProvider({
         syncConnectionSummary()
       }
 
+      pc.oniceconnectionstatechange = () => {
+        syncConnectionSummary()
+        if (pc.iceConnectionState === 'failed') {
+          setError(
+            'Voice audio could not connect directly between devices (NAT/firewall). Reconnect or configure a TURN server if on separate networks.',
+          )
+        }
+      }
+
       pc.onconnectionstatechange = () => {
         syncConnectionSummary()
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (pc.connectionState === 'connected') {
+          setError(null)
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           cleanupPeer(peerId)
           syncConnectionSummary()
         }
@@ -261,12 +352,16 @@ export function WebRTCProvider({
   )
 
   const initiateOfferToPeer = useCallback(
-    async (peerId: number) => {
+    async (peerId: number, forceReset = false) => {
+      if (forceReset) {
+        cleanupPeer(peerId)
+      }
       const pc = getOrCreatePeer(peerId)
       if (!pc || pc.signalingState !== 'stable') return
 
       try {
-        const offer = await pc.createOffer()
+        offerSentAtRef.current.set(peerId, Date.now())
+        const offer = await pc.createOffer({ offerToReceiveAudio: true })
         await pc.setLocalDescription(offer)
         if (offer.sdp) {
           await sendSignal(peerId, 'offer', {
@@ -275,10 +370,10 @@ export function WebRTCProvider({
           })
         }
       } catch {
-        // Ignore transient negotiation race
+        offerSentAtRef.current.delete(peerId)
       }
     },
-    [getOrCreatePeer, sendSignal],
+    [cleanupPeer, getOrCreatePeer, sendSignal],
   )
 
   const refreshPeersAndConnect = useCallback(async () => {
@@ -304,30 +399,52 @@ export function WebRTCProvider({
         rawPeers.map((peer) => {
           const pid = Number(peer.id)
           const pc = pcsRef.current.get(pid)
+          const peerConnected =
+            pid === localUserId ||
+            pc?.connectionState === 'connected' ||
+            pc?.iceConnectionState === 'connected' ||
+            pc?.iceConnectionState === 'completed'
           return {
             id: String(peer.id),
             name: peer.name,
             avatar: peer.avatar,
             isHost: Boolean(peer.is_host),
             isSelf: pid === localUserId,
-            connected:
-              pid === localUserId || pc?.connectionState === 'connected',
+            connected: peerConnected,
           }
         }),
       )
 
-      // Deterministic glare-free initiation: higher user ID initiates offers
+      const now = Date.now()
+      // Higher user ID initiates offers (and retries unanswered offers after 10s so late joiners connect)
       for (const peer of rawPeers) {
         const pid = Number(peer.id)
         if (pid === localUserId) continue
-        if (!pcsRef.current.has(pid) && localUserId > pid) {
+        const existing = pcsRef.current.get(pid)
+        if (!existing && localUserId > pid) {
           void initiateOfferToPeer(pid)
+        } else if (
+          existing &&
+          localUserId > pid &&
+          existing.connectionState !== 'connected' &&
+          existing.iceConnectionState !== 'connected' &&
+          existing.iceConnectionState !== 'completed'
+        ) {
+          const sentAt = offerSentAtRef.current.get(pid) ?? 0
+          if (now - sentAt > STALE_OFFER_RETRY_MS) {
+            void initiateOfferToPeer(pid, true)
+          }
         }
       }
-    } catch {
-      // Transient network errors handled on next refresh
+      syncConnectionSummary()
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not reach voice signaling server.',
+      )
     }
-  }, [cleanupPeer, initiateOfferToPeer, localUserId, roomId])
+  }, [cleanupPeer, initiateOfferToPeer, localUserId, roomId, syncConnectionSummary])
 
   const pollSignals = useCallback(async () => {
     if (!roomId || !joinedRef.current || localUserId === null) return
@@ -344,12 +461,19 @@ export function WebRTCProvider({
         if (msg.type === 'offer' && msg.data.sdp) {
           const existing = pcsRef.current.get(fromId)
           const isPolite = localUserId < fromId
+          const sentAt = offerSentAtRef.current.get(fromId) ?? 0
+          const isFreshGlare =
+            Boolean(existing) &&
+            existing?.signalingState === 'have-local-offer' &&
+            Date.now() - sentAt < GLARE_WINDOW_MS
 
-          if (existing && existing.signalingState !== 'stable') {
-            if (!isPolite) {
-              // Impolite peer keeps its own offer
-              continue
-            }
+          if (isFreshGlare && !isPolite) {
+            // True simultaneous glare: impolite peer keeps its fresh offer
+            continue
+          }
+
+          // Replace any stale/previous RTCPeerConnection cleanly before answering
+          if (existing) {
             cleanupPeer(fromId)
           }
 
@@ -454,14 +578,17 @@ export function WebRTCProvider({
       setJoined(true)
       setIsMuted(false)
       setIsDeafened(false)
-      setIsConnected(true)
-      setConnectionStatus('connected')
+      setIsConnected(false)
+      setConnectedPeerCount(0)
+      setConnectionStatus('connecting')
+
+      startMicMeter(stream)
 
       await refreshPeersAndConnect()
       await pollSignals()
 
-      // If we are the lower user ID and the higher ID joined earlier, nudge with an offer
-      // after a short delay if no peer connection was created yet.
+      // If we are the lower user ID and the higher ID joined earlier, send an offer
+      // after 1.5s if no peer connection has been established yet.
       window.setTimeout(() => {
         if (!joinedRef.current || localUserId === null) return
         void request<VoicePeersResponse>(`/rooms/${roomId}/voice/peers`)
@@ -500,6 +627,7 @@ export function WebRTCProvider({
     pollSignals,
     refreshPeersAndConnect,
     roomId,
+    startMicMeter,
   ])
 
   const leaveVoice = useCallback(() => {
@@ -535,9 +663,13 @@ export function WebRTCProvider({
   }, [])
 
   const unlockAudio = useCallback(async () => {
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      await audioCtxRef.current.resume().catch(() => {})
+    }
     let stillBlocked = false
     for (const audio of remoteAudiosRef.current.values()) {
       audio.muted = deafenedRef.current
+      audio.volume = 1
       try {
         await audio.play()
       } catch {
@@ -555,7 +687,7 @@ export function WebRTCProvider({
       void refreshPeersAndConnect()
     }, 5000)
 
-    const signalInterval = reverbConnected ? 3500 : 1500
+    const signalInterval = reverbConnected ? 2500 : 1200
     const signalTimer = window.setInterval(() => {
       void pollSignals()
     }, signalInterval)
@@ -589,10 +721,12 @@ export function WebRTCProvider({
   const value: WebRTCContextValue = {
     participants,
     isConnected,
+    connectedPeerCount,
     isMuted,
     isDeafened,
     connectionStatus,
     joined,
+    micLevel,
     error,
     audioBlocked,
     isSupported,

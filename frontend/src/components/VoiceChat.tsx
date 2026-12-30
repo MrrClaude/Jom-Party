@@ -23,10 +23,12 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
   const {
     participants,
     isConnected,
+    connectedPeerCount,
     isMuted,
     isDeafened,
     connectionStatus,
     joined,
+    micLevel,
     error,
     audioBlocked,
     isSupported,
@@ -59,7 +61,11 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                     : 'bg-slate-500'
               }`}
             />
-            {joined ? (isConnected ? 'Connected' : connectionStatus) : 'Not joined'}
+            {joined
+              ? connectedPeerCount > 0
+                ? `Connected (${connectedPeerCount})`
+                : 'Waiting for peers'
+              : 'Not joined'}
           </Badge>
         </div>
         <CardDescription>
@@ -81,6 +87,19 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
           </Button>
         ) : (
           <>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                <span>{isMuted ? 'Microphone muted' : 'Microphone input'}</span>
+                <span>{isMuted ? '0%' : `${micLevel}%`}</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full bg-emerald-400 transition-all duration-100"
+                  style={{ width: `${isMuted ? 0 : micLevel}%` }}
+                />
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-2">
               <Button
                 variant={isMuted ? 'danger' : 'outline'}

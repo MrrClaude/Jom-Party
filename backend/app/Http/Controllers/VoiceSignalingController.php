@@ -25,7 +25,7 @@ class VoiceSignalingController extends ApiController
         $members = $room->members()
             ->whereNull('left_at')
             ->whereNull('banned_at')
-            ->with('user:id,name,avatar_path')
+            ->with('user:id,name')
             ->get();
 
         $turn = config('services.rtc.turn');
