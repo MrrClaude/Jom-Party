@@ -39,22 +39,23 @@ it('allows active room members to list voice peers and exchange WebRTC voice sig
         'data' => ['sdp' => 'v=0'],
     ])->assertStatus(422);
 
-    // Host sends voice offer to Android viewer
+    // Host sends voice offer with RFC-4566 trailing CRLF (required by Safari/WebKit)
+    $rawSdp = "v=0\r\no=- 123 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
     $this->postJson("/api/rooms/{$room->public_id}/voice/signaling", [
         'to' => $androidViewer->id,
         'type' => 'offer',
-        'data' => ['sdp' => 'v=0-voice-offer', 'type' => 'offer'],
+        'data' => ['sdp' => $rawSdp, 'type' => 'offer'],
     ])->assertOk();
 
     Event::assertDispatched(VoiceSignalSent::class);
 
-    // Android viewer receives all queued voice signals (without needing peer query param)
+    // Android/iPhone viewer receives the exact SDP with trailing CRLF preserved
     Sanctum::actingAs($androidViewer);
     $this->getJson("/api/rooms/{$room->public_id}/voice/signaling")
         ->assertOk()
         ->assertJsonPath('data.messages.0.from', $host->id)
         ->assertJsonPath('data.messages.0.type', 'offer')
-        ->assertJsonPath('data.messages.0.data.sdp', 'v=0-voice-offer');
+        ->assertJsonPath('data.messages.0.data.sdp', $rawSdp);
 
     // Second fetch is empty (consumed)
     $this->getJson("/api/rooms/{$room->public_id}/voice/signaling")

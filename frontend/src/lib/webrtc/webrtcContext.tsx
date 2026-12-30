@@ -62,6 +62,14 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
 const GLARE_WINDOW_MS = 4000
 const STALE_OFFER_RETRY_MS = 10000
 
+function normalizeSdp(sdp: string): string {
+  const crlf = sdp
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n/g, '\r\n')
+  return crlf.endsWith('\r\n') ? crlf : `${crlf}\r\n`
+}
+
 function buildIceServers(turn: TurnConfig | null): RTCIceServer[] {
   if (!turn || !turn.urls?.length) {
     return DEFAULT_STUN_SERVERS
@@ -688,7 +696,7 @@ export function WebRTCProvider({
             try {
               await pc.setRemoteDescription({
                 type: 'offer',
-                sdp: msg.data.sdp,
+                sdp: normalizeSdp(msg.data.sdp),
               })
               const queued = pendingIceRef.current.get(fromId) ?? []
               pendingIceRef.current.delete(fromId)
@@ -717,7 +725,7 @@ export function WebRTCProvider({
               try {
                 await pc.setRemoteDescription({
                   type: 'answer',
-                  sdp: msg.data.sdp,
+                  sdp: normalizeSdp(msg.data.sdp),
                 })
                 const queued = pendingIceRef.current.get(fromId) ?? []
                 pendingIceRef.current.delete(fromId)

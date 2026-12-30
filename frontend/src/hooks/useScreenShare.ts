@@ -70,6 +70,14 @@ const VIDEO_MAX_BITRATE_BPS = 3_500_000
 const VIDEO_MAX_FRAMERATE = 30
 const AUDIO_MAX_BITRATE_BPS = 128_000
 
+function normalizeSdp(sdp: string): string {
+  const crlf = sdp
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n/g, '\r\n')
+  return crlf.endsWith('\r\n') ? crlf : `${crlf}\r\n`
+}
+
 function buildIceServers(turn: TurnConfig | null): RTCIceServer[] {
   if (!turn || !turn.urls?.length) {
     return DEFAULT_STUN_SERVERS
@@ -571,7 +579,7 @@ export function useScreenShare({
               if (pc.signalingState === 'have-local-offer') {
                 await pc.setRemoteDescription({
                   type: 'answer',
-                  sdp: msg.data.sdp,
+                  sdp: normalizeSdp(msg.data.sdp),
                 })
                 const queued = hostPendingIceRef.current.get(msg.from) ?? []
                 hostPendingIceRef.current.delete(msg.from)
@@ -692,9 +700,10 @@ export function useScreenShare({
         }
       }
 
-      await pc.setRemoteDescription(
-        new RTCSessionDescription({ type: 'offer', sdp: msg.data.sdp }),
-      )
+      await pc.setRemoteDescription({
+        type: 'offer',
+        sdp: normalizeSdp(msg.data.sdp),
+      })
 
       const queued = viewerPendingIceRef.current
       viewerPendingIceRef.current = []
