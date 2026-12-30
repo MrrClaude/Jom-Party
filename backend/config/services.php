@@ -35,4 +35,35 @@ return [
         ],
     ],
 
+    'google' => [
+        'client_id' => env('GOOGLE_CLIENT_ID'),
+        'client_secret' => env('GOOGLE_CLIENT_SECRET'),
+        'redirect' => env('GOOGLE_REDIRECT_URI'),
+    ],
+
+    'rtc' => [
+        'turn' => [
+            'urls' => array_values(array_filter(array_filter([
+                env('TURN_URL'),
+                env('TURN_URL_2'),
+            ]))),
+            'username' => env('TURN_USERNAME'),
+            'credential' => env('TURN_CREDENTIAL'),
+        ],
+    ],
+
+    'livekit' => [
+        'url' => env('LIVEKIT_URL', 'ws://livekit:7880'),
+        'http_url' => env('LIVEKIT_HTTP_URL', 'http://livekit:7880'),
+        'public_url' => env('LIVEKIT_PUBLIC_URL', ''),
+        'api_key' => env('LIVEKIT_API_KEY', ''),
+        'api_secret' => env('LIVEKIT_API_SECRET', ''),
+    ],
+
+    'remote_browser' => [
+        'enabled' => filter_var(env('REMOTE_BROWSER_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'url' => env('REMOTE_BROWSER_URL', 'http://remote-browser:4000'),
+        'secret' => env('REMOTE_BROWSER_SECRET', ''),
+    ],
+
 ];
