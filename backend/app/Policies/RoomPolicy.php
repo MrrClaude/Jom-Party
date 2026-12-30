@@ -88,6 +88,11 @@ class RoomPolicy
         return $user->isHostOf($room);
     }
 
+    public function moderateVoice(User $user, Room $room): bool
+    {
+        return $user->isHostOf($room);
+    }
+
     public function requestControl(User $user, Room $room): bool
     {
         return ! $user->isHostOf($room) && $user->isMemberOf($room);

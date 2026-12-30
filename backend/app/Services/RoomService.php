@@ -254,6 +254,14 @@ class RoomService
             'last_active_at' => now(),
         ]);
 
+        // New room owner cannot remain voice-blocked
+        $room->members()
+            ->where('user_id', $newHostId)
+            ->update([
+                'voice_blocked_at' => null,
+                'voice_blocked_by' => null,
+            ]);
+
         $room->controlRequests()
             ->where('status', RoomControlRequest::STATUS_APPROVED)
             ->update([
@@ -345,12 +353,16 @@ class RoomService
             ->get();
 
         return $members->map(function ($member) use ($room) {
+            $isHost = (int) $member->user_id === (int) $room->host_id;
+
             return [
                 'user_id' => (int) $member->user_id,
                 'user_name' => $member->user?->name,
                 'avatar_path' => $member->user?->avatar_path,
-                'role' => (int) $member->user_id === (int) $room->host_id ? 'host' : 'member',
+                'role' => $isHost ? 'host' : 'member',
                 'joined_at' => $member->joined_at,
+                'voice_blocked' => ! $isHost && $member->isVoiceBlocked(),
+                'voice_blocked_at' => ! $isHost ? $member->voice_blocked_at?->toIso8601String() : null,
             ];
         })->values()->all();
     }
@@ -376,6 +388,16 @@ class RoomService
             ? ($isHost || ($room->canBeControlledBy($viewer) && $strategy['supports_native_sync'] && $activeEngine === PlaybackEngineResolver::ENGINE_NATIVE))
             : false;
 
+        $myVoiceBlocked = false;
+        if ($viewer && ! $isHost) {
+            $myVoiceBlocked = $room->members()
+                ->where('user_id', $viewer->id)
+                ->whereNull('left_at')
+                ->whereNull('banned_at')
+                ->whereNotNull('voice_blocked_at')
+                ->exists();
+        }
+
         return [
             'id' => $room->public_id,
             'public_id' => $room->public_id,
@@ -397,6 +419,7 @@ class RoomService
             'version' => $playback ? (int) $playback->version : 1,
             'member_count' => $room->members()->whereNull('left_at')->whereNull('banned_at')->count(),
             'is_host' => $isHost,
+            'my_voice_blocked' => $myVoiceBlocked,
             'guest_control_enabled' => (bool) $room->guest_control_enabled,
             'controller_user_id' => $room->controller_user_id !== null ? (int) $room->controller_user_id : null,
             'controller_name' => $room->controller?->name,

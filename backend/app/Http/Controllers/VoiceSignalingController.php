@@ -3,14 +3,49 @@
 namespace App\Http\Controllers;
 
 use App\Events\VoiceSignalSent;
+use App\Exceptions\RoomActionException;
+use App\Http\Requests\Room\VoiceModerationRequest;
 use App\Models\Room;
+use App\Services\VoiceModerationService;
 use App\Support\SafeBroadcast;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 
 class VoiceSignalingController extends ApiController
 {
     private const QUEUE_TTL = 300;
+
+    public function __construct(
+        private readonly VoiceModerationService $moderation,
+    ) {}
+
+    public function moderate(VoiceModerationRequest $request, string $roomId, int $userId): JsonResponse
+    {
+        $room = Room::where('public_id', $roomId)->firstOrFail();
+
+        if ($room->closed_at) {
+            return $this->error('This room has been closed by the host.', 410);
+        }
+
+        $this->authorize('moderateVoice', $room);
+
+        try {
+            $result = $this->moderation->setVoiceBlocked(
+                $room,
+                $request->user(),
+                $userId,
+                (bool) $request->validated('blocked'),
+            );
+        } catch (RoomActionException $e) {
+            return $this->error($e->getMessage(), $e->status);
+        }
+
+        return $this->success(
+            $result,
+            $result['voice_blocked'] ? 'Member voice blocked' : 'Member voice unblocked',
+        );
+    }
 
     public function peers(Request $request, string $roomId)
     {
@@ -35,11 +70,15 @@ class VoiceSignalingController extends ApiController
                 'public_id' => $room->public_id,
             ],
             'peers' => $members->map(function ($member) use ($room) {
+                $isHost = (int) $member->user_id === (int) $room->host_id;
+
                 return [
                     'id' => (string) $member->user_id,
                     'name' => $member->user?->name ?? 'Participant',
                     'avatar' => $member->user?->avatar_path ?? '',
-                    'is_host' => (int) $member->user_id === (int) $room->host_id,
+                    'is_host' => $isHost,
+                    'voice_blocked' => ! $isHost && $member->isVoiceBlocked(),
+                    'voice_blocked_at' => ! $isHost ? $member->voice_blocked_at?->toIso8601String() : null,
                 ];
             })->values(),
             'turn' => ($turn && ! empty($turn['urls'])) ? [
@@ -102,16 +141,36 @@ class VoiceSignalingController extends ApiController
             }
         }
 
+        $payloadData = $validated['data'];
+
+        // Server-side SDP direction enforcement for blocked members (prevents transmitting while allowing listening)
+        if ($validated['type'] === 'offer' || $validated['type'] === 'answer') {
+            $senderBlocked = (int) $member->user_id !== (int) $room->host_id && $member->isVoiceBlocked();
+            $targetBlocked = (int) $target->user_id !== (int) $room->host_id && $target->isVoiceBlocked();
+
+            if ($senderBlocked) {
+                $payloadData['sdp'] = $this->moderation->enforceSdpDirection(
+                    (string) $payloadData['sdp'],
+                    'recvonly',
+                );
+            } elseif ($targetBlocked) {
+                $payloadData['sdp'] = $this->moderation->enforceSdpDirection(
+                    (string) $payloadData['sdp'],
+                    'sendonly',
+                );
+            }
+        }
+
         $senderId = (int) $request->user()->id;
         $targetId = (int) $validated['to'];
         $queueKey = "voice:{$room->public_id}:{$targetId}:{$senderId}";
 
-        Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey, $senderId, $validated): void {
+        Cache::lock("lock:{$queueKey}", 5)->block(3, function () use ($queueKey, $senderId, $validated, $payloadData): void {
             $queue = Cache::get($queueKey, []);
             $queue[] = [
                 'from' => $senderId,
                 'type' => $validated['type'],
-                'data' => $validated['data'],
+                'data' => $payloadData,
                 'created_at' => now()->toIso8601String(),
             ];
 
