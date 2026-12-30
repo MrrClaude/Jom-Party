@@ -750,6 +750,25 @@ export function WebRTCProvider({
    * Apply authoritative server voice-block state changes immediately to
    * both the blocked user and all other participants' existing peer connections.
    */
+  const setPeerAudioDirectionInPlace = useCallback(
+    (pc: RTCPeerConnection, direction: RTCRtpTransceiverDirection) => {
+      if (typeof pc.getTransceivers !== 'function') return
+      try {
+        for (const transceiver of pc.getTransceivers()) {
+          const kind =
+            transceiver.sender?.track?.kind ??
+            transceiver.receiver?.track?.kind
+          if (kind === 'audio') {
+            transceiver.direction = direction
+          }
+        }
+      } catch {
+        // Ignore on browsers without transceiver direction mutation
+      }
+    },
+    [],
+  )
+
   const applyVoiceModerationState = useCallback(
     (nextBlockedSet: Set<number>, selfBlocked: boolean) => {
       const prevSelfBlocked = isVoiceBlockedRef.current
@@ -759,7 +778,9 @@ export function WebRTCProvider({
       isVoiceBlockedRef.current = selfBlocked
       setIsVoiceBlocked(selfBlocked)
 
-      // 1. Self became blocked: immediately kill microphone transmission & switch peers to recvonly
+      // 1. Self became blocked: kill ONLY microphone input in-place.
+      // NEVER destroy existing peer connections or incoming <audio> elements so
+      // the blocked member keeps hearing everyone automatically without clicking anything.
       if (selfBlocked && !prevSelfBlocked) {
         setVoiceUnblockedNotice(null)
         mutedRef.current = true
@@ -768,11 +789,13 @@ export function WebRTCProvider({
 
         if (joinedRef.current) {
           void replaceOutgoingAudioTrackOnPeers(null)
-          // Renegotiate all existing peers as receive-only so we keep hearing everyone
-          const peerIds = Array.from(pcsRef.current.keys())
-          for (const pid of peerIds) {
-            void initiateOfferRef.current?.(pid, true)
-          }
+          pcsRef.current.forEach((pc, pid) => {
+            setPeerAudioDirectionInPlace(pc, 'recvonly')
+            // Only renegotiate in-place without tearing down the connection/audio element
+            if (localUserId !== null && localUserId > pid) {
+              void initiateOfferRef.current?.(pid, false)
+            }
+          })
         }
       }
 
@@ -797,17 +820,22 @@ export function WebRTCProvider({
           const nowBlocked = nextBlockedSet.has(pid)
           if (wasBlocked === nowBlocked) return
 
+          const pc = pcsRef.current.get(pid)
           if (nowBlocked) {
             // Immediately drop & silence any inbound audio from newly blocked peer
             removeRemoteAudio(pid)
-            // Recreate connection as sendonly so blocked peer still hears us but cannot send RTP audio
-            if (pcsRef.current.has(pid)) {
-              void initiateOfferRef.current?.(pid, true)
+            // Switch existing connection in-place to sendonly so blocked peer still hears us seamlessly
+            if (pc) {
+              setPeerAudioDirectionInPlace(pc, 'sendonly')
+              void initiateOfferRef.current?.(pid, false)
             }
           } else {
-            // Peer unblocked: renegotiate back to sendrecv so we can hear them once they manually unmute
-            if (pcsRef.current.has(pid) && localUserId !== null && localUserId > pid) {
-              void initiateOfferRef.current?.(pid, true)
+            // Peer unblocked: switch transceiver back to sendrecv in-place so we hear them once they unmute
+            if (pc) {
+              setPeerAudioDirectionInPlace(pc, 'sendrecv')
+              if (localUserId !== null && localUserId > pid) {
+                void initiateOfferRef.current?.(pid, false)
+              }
             }
           }
         })
@@ -819,6 +847,7 @@ export function WebRTCProvider({
       localUserId,
       removeRemoteAudio,
       replaceOutgoingAudioTrackOnPeers,
+      setPeerAudioDirectionInPlace,
       stopLocalMicrophone,
       syncConnectionSummary,
     ],
@@ -1032,9 +1061,16 @@ export function WebRTCProvider({
 
         const playPromise = audio.play()
         if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(() => {
-            setAudioBlocked(true)
-          })
+          playPromise
+            .then(() => {
+              setAudioBlocked(false)
+            })
+            .catch((err: unknown) => {
+              const name = err instanceof DOMException ? err.name : ''
+              // Ignore transient AbortError when streams update during renegotiation
+              if (name === 'AbortError') return
+              setAudioBlocked(true)
+            })
         }
         syncConnectionSummary()
       }
@@ -1229,11 +1265,17 @@ export function WebRTCProvider({
               continue
             }
 
-            if (existing) {
+            const canReuseInPlace =
+              Boolean(existing) &&
+              existing?.signalingState === 'stable' &&
+              existing?.connectionState !== 'closed' &&
+              existing?.connectionState !== 'failed'
+
+            if (existing && !canReuseInPlace) {
               cleanupPeer(fromId)
             }
 
-            const pc = getOrCreatePeer(fromId)
+            const pc = canReuseInPlace ? existing! : getOrCreatePeer(fromId)
             if (!pc) continue
 
             try {
@@ -1241,6 +1283,11 @@ export function WebRTCProvider({
                 type: 'offer',
                 sdp: normalizeSdp(msg.data.sdp),
               })
+              if (isVoiceBlockedRef.current) {
+                setPeerAudioDirectionInPlace(pc, 'recvonly')
+              } else if (blockedPeersRef.current.has(fromId)) {
+                setPeerAudioDirectionInPlace(pc, 'sendonly')
+              }
               const queued = pendingIceRef.current.get(fromId) ?? []
               pendingIceRef.current.delete(fromId)
               for (const candidate of queued) {
@@ -1305,7 +1352,14 @@ export function WebRTCProvider({
     } finally {
       pollingInFlightRef.current = false
     }
-  }, [cleanupPeer, getOrCreatePeer, localUserId, roomId, sendSignal])
+  }, [
+    cleanupPeer,
+    getOrCreatePeer,
+    localUserId,
+    roomId,
+    sendSignal,
+    setPeerAudioDirectionInPlace,
+  ])
 
   useEffect(() => {
     pollSignalsRef.current = pollSignals
@@ -1522,10 +1576,22 @@ export function WebRTCProvider({
       void refreshAudioDevices()
       void initDenoiserForStream(rawStream, currentMode)
 
-      // Renegotiate peers from recvonly to sendrecv so others can hear us
-      const peerIds = Array.from(pcsRef.current.keys())
-      for (const pid of peerIds) {
-        void initiateOfferToPeer(pid, true)
+      // Renegotiate peers from recvonly to sendrecv in-place (keeps incoming audio uninterrupted)
+      const audioTrack = rawStream.getAudioTracks()[0]
+      for (const [pid, pc] of pcsRef.current.entries()) {
+        setPeerAudioDirectionInPlace(
+          pc,
+          blockedPeersRef.current.has(pid) ? 'sendonly' : 'sendrecv',
+        )
+        const sender = pc
+          .getSenders()
+          .find((s) => s.track?.kind === 'audio' || s.track === null)
+        if (sender && typeof sender.replaceTrack === 'function' && audioTrack) {
+          await sender.replaceTrack(audioTrack).catch(() => {})
+        } else if (audioTrack) {
+          pc.addTrack(audioTrack, rawStream)
+        }
+        void initiateOfferToPeer(pid, false)
       }
     } catch (err) {
       const domName = err instanceof DOMException ? err.name : ''
@@ -1550,6 +1616,7 @@ export function WebRTCProvider({
     isSupported,
     joinVoice,
     refreshAudioDevices,
+    setPeerAudioDirectionInPlace,
     stopLocalMicrophone,
   ])
 
@@ -1602,10 +1669,22 @@ export function WebRTCProvider({
           setMicPermissionDenied(false)
           void initDenoiserForStream(rawStream, noiseModeRef.current)
 
-          // Renegotiate peers from recvonly back to sendrecv
-          const peerIds = Array.from(pcsRef.current.keys())
-          for (const pid of peerIds) {
-            void initiateOfferToPeer(pid, true)
+          // Renegotiate peers from recvonly back to sendrecv in-place
+          const audioTrack = rawStream.getAudioTracks()[0]
+          for (const [pid, pc] of pcsRef.current.entries()) {
+            setPeerAudioDirectionInPlace(
+              pc,
+              blockedPeersRef.current.has(pid) ? 'sendonly' : 'sendrecv',
+            )
+            const sender = pc
+              .getSenders()
+              .find((s) => s.track?.kind === 'audio' || s.track === null)
+            if (sender && typeof sender.replaceTrack === 'function' && audioTrack) {
+              await sender.replaceTrack(audioTrack).catch(() => {})
+            } else if (audioTrack) {
+              pc.addTrack(audioTrack, rawStream)
+            }
+            void initiateOfferToPeer(pid, false)
           }
         } catch {
           mutedRef.current = true
@@ -1635,6 +1714,7 @@ export function WebRTCProvider({
     initiateOfferToPeer,
     isSupported,
     retryMicrophone,
+    setPeerAudioDirectionInPlace,
   ])
 
   const toggleDeafen = useCallback(() => {
@@ -1812,6 +1892,23 @@ export function WebRTCProvider({
     }
     setAudioBlocked(stillBlocked)
   }, [])
+
+  // Silently unlock voice audio on the user's very first tap/click/key anywhere
+  // if the browser blocked cold-load autoplay (especially in listen-only blocked mode)
+  useEffect(() => {
+    if (!audioBlocked) return
+    const handleUnlock = () => {
+      void unlockAudio()
+    }
+    window.addEventListener('pointerdown', handleUnlock, { passive: true })
+    window.addEventListener('touchstart', handleUnlock, { passive: true })
+    window.addEventListener('keydown', handleUnlock, { passive: true })
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock)
+      window.removeEventListener('touchstart', handleUnlock)
+      window.removeEventListener('keydown', handleUnlock)
+    }
+  }, [audioBlocked, unlockAudio])
 
   // Real-time multi-speaker Voice Activity Detection & Audio Ducking evaluator
   useEffect(() => {

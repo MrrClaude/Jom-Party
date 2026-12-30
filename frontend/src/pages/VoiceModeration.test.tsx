@@ -98,9 +98,18 @@ class MockRTCPeerConnection {
   }> = []
 
   addTransceiver(kind: string, init?: { direction?: string }) {
-    const t = { kind, direction: init?.direction ?? 'sendrecv' }
+    const t = {
+      kind,
+      direction: init?.direction ?? 'sendrecv',
+      sender: { track: { kind } },
+      receiver: { track: { kind } },
+    }
     this.transceivers.push(t)
     return t
+  }
+
+  getTransceivers() {
+    return this.transceivers
   }
 
   addTrack(track: MockTrack) {
@@ -438,5 +447,112 @@ describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
       expect(getUserMediaMock).toHaveBeenCalledTimes(1)
     })
     expect(screen.getByRole('button', { name: /^mute$/i })).toBeInTheDocument()
+  })
+
+  it('keeps incoming remote audio playing automatically without requiring Enable audio when owner blocks a connected member live', async () => {
+    const micTrack = new MockTrack()
+    const getUserMediaMock = vi.fn().mockResolvedValue(new MockMediaStream([micTrack]))
+    const pcs: TrackingPC[] = []
+
+    class TrackingPC extends MockRTCPeerConnection {
+      closed = false
+      constructor() {
+        super()
+        pcs.push(this)
+      }
+      override close() {
+        this.closed = true
+        super.close()
+      }
+    }
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: getUserMediaMock,
+        enumerateDevices: vi.fn().mockResolvedValue([]),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    })
+    vi.stubGlobal('RTCPeerConnection', TrackingPC)
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+
+    let serverSelfBlocked = false
+    const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/sanctum/csrf-cookie')) return Promise.resolve(new Response(null, { status: 204 }))
+      if (url.endsWith('/api/auth/user')) return Promise.resolve(jsonResponse(memberUser))
+      if (url.endsWith('/api/rooms/MODRM1/voice/peers')) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              peers: [
+                { id: 1, name: 'Room Owner', avatar: null, voice_blocked: false },
+                { id: 2, name: 'Alex Member', avatar: null, voice_blocked: serverSelfBlocked },
+              ],
+            },
+          }),
+        )
+      }
+      return Promise.resolve(jsonResponse({ success: true, data: { messages: [] } }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { rerender } = render(
+      <AuthProvider>
+        <WebRTCProvider
+          roomId="MODRM1"
+          initialVoiceBlocked={false}
+          blockedUserIds={[]}
+        >
+          <VoiceChat />
+          <VoiceUserDock userName="Alex Member" />
+        </WebRTCProvider>
+      </AuthProvider>,
+    )
+
+    // Wait for Alex (id 2 > 1) to auto-connect to Room Owner (id 1)
+    await waitFor(() => {
+      expect(pcs).toHaveLength(1)
+    })
+
+    // Simulate incoming voice track from Room Owner (already playing)
+    const ownerTrack = new MockTrack()
+    pcs[0].ontrack?.({
+      track: ownerTrack as unknown as MediaStreamTrack,
+      streams: [new MockMediaStream([ownerTrack]) as unknown as MediaStream],
+    } as unknown as RTCTrackEvent)
+
+    const existingAudioEl = document.querySelector('audio[data-voice-peer="1"]') as HTMLAudioElement | null
+    expect(existingAudioEl).not.toBeNull()
+    expect(existingAudioEl?.muted).toBe(false)
+
+    // Owner blocks Alex's voice live -> ONLY Alex's mic input stops; peer connection & incoming <audio> stay intact!
+    serverSelfBlocked = true
+    rerender(
+      <AuthProvider>
+        <WebRTCProvider
+          roomId="MODRM1"
+          initialVoiceBlocked={true}
+          blockedUserIds={[2]}
+        >
+          <VoiceChat />
+          <VoiceUserDock userName="Alex Member" />
+        </WebRTCProvider>
+      </AuthProvider>,
+    )
+
+    await waitFor(() => {
+      expect(micTrack.stopped).toBe(true)
+      expect(screen.getByText('The room owner has disabled your microphone.')).toBeInTheDocument()
+    })
+
+    // Same peer connection and exact same incoming <audio> element remain alive and unmuted, with NO "Enable audio" prompt!
+    expect(pcs[0].closed).toBe(false)
+    expect(document.querySelector('audio[data-voice-peer="1"]')).toBe(existingAudioEl)
+    expect(existingAudioEl?.muted).toBe(false)
+    expect(screen.queryByRole('button', { name: /enable audio/i })).not.toBeInTheDocument()
   })
 })
