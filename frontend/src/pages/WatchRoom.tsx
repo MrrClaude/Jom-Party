@@ -150,7 +150,6 @@ function StreamVideo({
     useWebRTC()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
-  const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [viewerMuted, setViewerMuted] = useState(false)
   const [viewerVolume, setViewerVolume] = useState(1)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -161,6 +160,7 @@ function StreamVideo({
   const viewerMutedRef = useRef(viewerMuted)
   const viewerVolumeRef = useRef(viewerVolume)
   const appliedDuckRef = useRef(1)
+  const awaitingGestureUnlockRef = useRef(false)
 
   useEffect(() => {
     viewerMutedRef.current = viewerMuted
@@ -168,17 +168,46 @@ function StreamVideo({
   }, [viewerMuted, viewerVolume])
 
   // Attach MediaStream ONLY when `stream` or `muted` changes (never on volume drag or ducking!)
+  // Automatically plays sound unmuted; if a browser enforces strict cold-load autoplay policy,
+  // plays video immediately and automatically unmutes on the user's first tap/click/keypress anywhere.
   useEffect(() => {
     const el = videoRef.current as
       | (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> })
       | null
     if (!el) return
+
+    let disposed = false
+    awaitingGestureUnlockRef.current = false
+
+    const applyUnmutedPlay = () => {
+      if (disposed) return
+      el.muted = muted ? true : viewerMutedRef.current
+      el.volume = Math.max(
+        0,
+        Math.min(1, viewerVolumeRef.current * appliedDuckRef.current),
+      )
+      const playPromise = el.play()
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise
+          .then(() => {
+            awaitingGestureUnlockRef.current = false
+          })
+          .catch((err: unknown) => {
+            if (disposed || muted) return
+            const name = err instanceof DOMException ? err.name : ''
+            // Transient AbortError while WebRTC audio/video tracks finish attaching: retry on canplay
+            if (name === 'AbortError') return
+            // Strict browser autoplay gate (e.g. cold page refresh with no prior gesture):
+            // keep video playing and auto-unmute silently on the very first interaction anywhere
+            awaitingGestureUnlockRef.current = true
+            el.muted = true
+            void el.play().catch(() => {})
+          })
+      }
+    }
+
     el.srcObject = stream
-    el.muted = muted ? true : viewerMutedRef.current
-    el.volume = Math.max(
-      0,
-      Math.min(1, viewerVolumeRef.current * appliedDuckRef.current),
-    )
+    applyUnmutedPlay()
 
     const handleDimensions = () => {
       if (el.videoWidth > 0 && el.videoHeight > 0) {
@@ -186,24 +215,41 @@ function StreamVideo({
       }
     }
 
-    el.addEventListener('loadedmetadata', handleDimensions)
-    el.addEventListener('resize', handleDimensions)
-
-    const playPromise = el.play()
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        if (!muted) {
-          // Android/iOS browsers often allow muted autoplay first, then let the user tap to unmute
-          el.muted = true
-          void el.play().catch(() => {})
-          setAutoplayBlocked(true)
-        }
-      })
+    const handleCanPlay = () => {
+      handleDimensions()
+      if (!muted && !viewerMutedRef.current && (el.paused || el.muted)) {
+        applyUnmutedPlay()
+      }
     }
 
+    const handleFirstUserInteraction = () => {
+      if (disposed || muted || viewerMutedRef.current) return
+      if (awaitingGestureUnlockRef.current || el.muted || el.paused) {
+        applyUnmutedPlay()
+      }
+    }
+
+    el.addEventListener('loadedmetadata', handleDimensions)
+    el.addEventListener('resize', handleDimensions)
+    el.addEventListener('canplay', handleCanPlay)
+    window.addEventListener('pointerdown', handleFirstUserInteraction, {
+      passive: true,
+    })
+    window.addEventListener('touchstart', handleFirstUserInteraction, {
+      passive: true,
+    })
+    window.addEventListener('keydown', handleFirstUserInteraction, {
+      passive: true,
+    })
+
     return () => {
+      disposed = true
       el.removeEventListener('loadedmetadata', handleDimensions)
       el.removeEventListener('resize', handleDimensions)
+      el.removeEventListener('canplay', handleCanPlay)
+      window.removeEventListener('pointerdown', handleFirstUserInteraction)
+      window.removeEventListener('touchstart', handleFirstUserInteraction)
+      window.removeEventListener('keydown', handleFirstUserInteraction)
     }
   }, [muted, stream])
 
@@ -275,19 +321,6 @@ function StreamVideo({
     }
   }, [])
 
-  const handleManualPlay = () => {
-    const el = videoRef.current
-    if (!el) return
-    el.muted = false
-    const baseVol = viewerVolume > 0 ? viewerVolume : 1
-    el.volume = Math.max(0, Math.min(1, baseVol * appliedDuckRef.current))
-    setViewerMuted(false)
-    void el
-      .play()
-      .then(() => setAutoplayBlocked(false))
-      .catch(() => {})
-  }
-
   const handleToggleViewerMute = () => {
     const el = videoRef.current
     const next = !viewerMuted
@@ -295,10 +328,17 @@ function StreamVideo({
     if (el) {
       el.muted = next
       if (!next) {
+        awaitingGestureUnlockRef.current = false
+        el.volume = Math.max(
+          0,
+          Math.min(
+            1,
+            (viewerVolume > 0 ? viewerVolume : 1) * appliedDuckRef.current,
+          ),
+        )
         void el.play().catch(() => {})
       }
     }
-    if (!next) setAutoplayBlocked(false)
   }
 
   const handleFullscreen = () => {
@@ -370,7 +410,7 @@ function StreamVideo({
               ) : (
                 <Volume2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
               )}
-              {viewerMuted ? 'Muted' : 'Audio'}
+              {viewerMuted ? 'Unmute' : 'Mute'}
             </Button>
             <input
               type="range"
@@ -418,18 +458,6 @@ function StreamVideo({
               {isFullscreen ? 'Exit' : 'Fullscreen'}
             </Button>
           </div>
-        </div>
-      )}
-
-      {autoplayBlocked && !muted && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-purple-500/40 bg-purple-500/10 px-4 py-3">
-          <p className="text-sm text-purple-100">
-            Your browser paused audio autoplay for the shared tab.
-          </p>
-          <Button size="sm" onClick={handleManualPlay} className="gap-1.5 shrink-0">
-            <Volume2 className="h-4 w-4" aria-hidden="true" />
-            Tap to play &amp; unmute
-          </Button>
         </div>
       )}
     </div>

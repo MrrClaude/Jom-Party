@@ -491,11 +491,21 @@ describe('Screen Sharing Quality, Adaptive Controls & Viewer Experience', () => 
       streams: [remoteStream as unknown as MediaStream],
     } as unknown as RTCTrackEvent)
 
-    const videoEl = await screen.findByLabelText('Shared tab stream')
+    const videoEl = (await screen.findByLabelText('Shared tab stream')) as HTMLVideoElement
     expect(videoEl).toBeInTheDocument()
+    expect(videoEl.muted).toBe(false)
+    expect(screen.queryByRole('button', { name: /tap to play & unmute/i })).not.toBeInTheDocument()
     expect(screen.getByLabelText('Screen share quality')).toHaveTextContent(/1080p/i)
     expect(screen.getByRole('button', { name: /fullscreen/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /^reconnect$/i })).toBeInTheDocument()
+
+    // Single Mute / Unmute button toggles shared screen sound cleanly
+    const muteStreamBtn = screen.getByRole('button', { name: /mute stream/i })
+    fireEvent.click(muteStreamBtn)
+    expect(videoEl.muted).toBe(true)
+    const unmuteStreamBtn = screen.getByRole('button', { name: /unmute stream/i })
+    fireEvent.click(unmuteStreamBtn)
+    expect(videoEl.muted).toBe(false)
 
     // Changing stream volume must NOT re-assign srcObject (no video decoder stutter)
     let srcObjectSets = 0
