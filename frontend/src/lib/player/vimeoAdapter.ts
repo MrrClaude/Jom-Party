@@ -14,6 +14,7 @@ interface VimeoPlayerInstance {
   setPlaybackRate(rate: number): Promise<number>
   getVolume?(): Promise<number>
   setVolume?(volume: number): Promise<number>
+  setMuted?(muted: boolean): Promise<boolean>
   on(event: string, cb: (...args: unknown[]) => void): void
   destroy(): Promise<void>
   ready(): Promise<void>
@@ -161,9 +162,18 @@ export class VimeoPlayerAdapter implements PlayerAdapter {
     }
   }
 
+  unlockAndPlay(): void {
+    if (this.destroyed || !this.player || !this.isReady) return
+    try {
+      void this.player.setMuted?.(false)?.catch(() => {})
+      void this.player.play().catch(() => {})
+    } catch {}
+  }
+
   async play(): Promise<void> {
     if (this.destroyed || !this.player || !this.isReady) return
     try {
+      void this.player.setMuted?.(false)?.catch(() => {})
       await this.player.play()
     } catch (err) {
       const name = err instanceof Error ? err.name : ''

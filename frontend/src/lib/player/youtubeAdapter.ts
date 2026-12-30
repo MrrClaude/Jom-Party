@@ -16,6 +16,8 @@ interface YTPlayerInstance {
   setPlaybackRate(rate: number): void
   getVolume?(): number
   setVolume?(volume: number): void
+  unMute?(): void
+  isMuted?(): boolean
   destroy(): void
 }
 
@@ -221,8 +223,39 @@ export class YouTubePlayerAdapter implements PlayerAdapter {
     }
   }
 
+  unlockAndPlay(): void {
+    if (this.destroyed || !this.player || !this.isReady) return
+    try {
+      if (typeof this.player.unMute === 'function') {
+        this.player.unMute()
+      }
+      if (
+        typeof this.player.getVolume === 'function' &&
+        typeof this.player.setVolume === 'function' &&
+        this.player.getVolume() === 0
+      ) {
+        this.player.setVolume(100)
+      }
+      this.player.playVideo()
+    } catch {
+      // Ignore transient iframe readiness errors
+    }
+  }
+
   async play(): Promise<void> {
     if (this.destroyed || !this.player || !this.isReady) return
+    try {
+      if (typeof this.player.unMute === 'function') {
+        this.player.unMute()
+      }
+      if (
+        typeof this.player.getVolume === 'function' &&
+        typeof this.player.setVolume === 'function' &&
+        this.player.getVolume() === 0
+      ) {
+        this.player.setVolume(100)
+      }
+    } catch {}
     this.player.playVideo()
 
     // Detect browser autoplay block: if YouTube stays unstarted/paused after a short delay

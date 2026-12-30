@@ -29,6 +29,8 @@ export interface PlayerAdapter {
   getDuration(): Promise<number>
   setRate(rate: number): Promise<void>
   setDuckingMultiplier?(multiplier: number): void
+  /** Synchronously unmute & start playback inside a user tap/click gesture (required by iOS Safari). */
+  unlockAndPlay?(): void
   destroy(): void
   onReady(cb: () => void): () => void
   onStateChange(cb: (state: PlayerState) => void): () => void

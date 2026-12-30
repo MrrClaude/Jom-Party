@@ -389,13 +389,24 @@ export function usePlaybackSync({
     }
   }, [enabled, fetchLatestPlayback, isClosed, roomId, syncClock])
 
+  const unlockPlayback = useCallback(() => {
+    if (adapterRef.current && playerReadyRef.current) {
+      adapterRef.current.unlockAndPlay?.()
+    }
+  }, [])
+
   const hostPlay = useCallback(async () => {
+    // Synchronously unlock & unmute inside the tap/click event before any await (required on iOS Safari)
+    if (adapterRef.current && playerReadyRef.current) {
+      markApplying()
+      adapterRef.current.unlockAndPlay?.()
+    }
     const pos =
       adapterRef.current && playerReadyRef.current
         ? await adapterRef.current.getPosition()
         : stateRef.current?.position_ms ?? 0
     await sendHostCommand('play', { position_ms: pos })
-  }, [sendHostCommand])
+  }, [markApplying, sendHostCommand])
 
   const hostPause = useCallback(async () => {
     const pos =
@@ -447,6 +458,9 @@ export function usePlaybackSync({
     if (!currentAdapter || !current) return
 
     markApplying()
+    // Call synchronously inside user gesture before any await so iOS Safari unlocks unmuted sound
+    currentAdapter.unlockAndPlay?.()
+
     try {
       const expectedMs = calculateExpectedPositionMs(current, getServerNowMs())
       await currentAdapter.seek(expectedMs)
@@ -458,6 +472,26 @@ export function usePlaybackSync({
       // Keep banner visible if still blocked
     }
   }, [getServerNowMs, markApplying])
+
+  // Automatically unlock & unmute playback on the user's very first tap/click/key anywhere
+  // when mobile Safari/Chrome blocked unmuted autoplay on initial load
+  useEffect(() => {
+    if (!autoplayBlocked || !enabled || isClosed) return
+
+    const handleFirstInteraction = () => {
+      void handleTapToJoinPlayback()
+    }
+
+    window.addEventListener('pointerdown', handleFirstInteraction, { passive: true })
+    window.addEventListener('touchstart', handleFirstInteraction, { passive: true })
+    window.addEventListener('keydown', handleFirstInteraction, { passive: true })
+
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstInteraction)
+      window.removeEventListener('touchstart', handleFirstInteraction)
+      window.removeEventListener('keydown', handleFirstInteraction)
+    }
+  }, [autoplayBlocked, enabled, handleTapToJoinPlayback, isClosed])
 
   return {
     playbackState,
@@ -472,6 +506,7 @@ export function usePlaybackSync({
     acceptServerState,
     fetchLatestPlayback,
     syncClock,
+    unlockPlayback,
     hostPlay,
     hostPause,
     hostSeek,

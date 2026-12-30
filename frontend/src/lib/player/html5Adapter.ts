@@ -120,9 +120,23 @@ export class Html5PlayerAdapter implements PlayerAdapter {
     }
   }
 
+  unlockAndPlay(): void {
+    if (this.destroyed) return
+    try {
+      this.video.muted = false
+      if (this.video.volume === 0) {
+        this.video.volume = this.userVolume > 0 ? this.userVolume : 1
+      }
+      void this.video.play().catch(() => {})
+    } catch {
+      // Ignore browser autoplay rejection outside user gesture
+    }
+  }
+
   async play(): Promise<void> {
     if (this.destroyed) return
     try {
+      this.video.muted = false
       await this.video.play()
     } catch (err) {
       const name = err instanceof DOMException ? err.name : ''

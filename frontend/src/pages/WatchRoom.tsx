@@ -1844,6 +1844,10 @@ export function WatchRoom() {
     setBusyAction('source')
     try {
       const autoPlay = detected.mode === 'synced_player'
+      if (autoPlay) {
+        // Prime media element synchronously inside the user's Update Link tap (iOS Safari)
+        playbackSync.unlockPlayback()
+      }
       const res = await request<{ data: PlaybackState }>(
         `/rooms/${roomId}/playback`,
         {
