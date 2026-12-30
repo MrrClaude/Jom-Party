@@ -16,30 +16,33 @@ import Privacy from './pages/Privacy'
 import NotFound from './pages/NotFound'
 import ErrorPage from './pages/ErrorPage'
 import { Navbar } from './components/layout/Navbar'
+import { AuthProvider } from './context/AuthContext'
 
 export function App() {
   return (
-    <BrowserRouter>
-      <Navbar />
-      <Routes>
-        <Route path="/" element={<Landing />} />
-        <Route path="/login" element={<Login />} />
-        <Route path="/register" element={<Register />} />
-        <Route path="/verify-email" element={<VerifyEmail />} />
-        <Route path="/forgot-password" element={<ForgotPassword />} />
-        <Route path="/reset-password" element={<ResetPassword />} />
-        <Route path="/dashboard" element={<Dashboard />} />
-        <Route path="/rooms/create" element={<CreateRoom />} />
-        <Route path="/join/:code" element={<JoinRoom />} />
-        <Route path="/room/:roomId" element={<WatchRoom />} />
-        <Route path="/profile" element={<Profile />} />
-        <Route path="/reports" element={<ReportAbuse />} />
-        <Route path="/terms" element={<Terms />} />
-        <Route path="/privacy" element={<Privacy />} />
-        <Route path="*" element={<NotFound />} />
-        <Route path="/error" element={<ErrorPage />} />
-      </Routes>
-    </BrowserRouter>
+    <AuthProvider>
+      <BrowserRouter>
+        <Navbar />
+        <Routes>
+          <Route path="/" element={<Landing />} />
+          <Route path="/login" element={<Login />} />
+          <Route path="/register" element={<Register />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
+          <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/rooms/create" element={<CreateRoom />} />
+          <Route path="/join/:code" element={<JoinRoom />} />
+          <Route path="/room/:roomId" element={<WatchRoom />} />
+          <Route path="/profile" element={<Profile />} />
+          <Route path="/reports" element={<ReportAbuse />} />
+          <Route path="/terms" element={<Terms />} />
+          <Route path="/privacy" element={<Privacy />} />
+          <Route path="*" element={<NotFound />} />
+          <Route path="/error" element={<ErrorPage />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
   )
 }
 

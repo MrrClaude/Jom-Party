@@ -13,7 +13,6 @@ function GoogleButton({
   return (
     <button
       type="button"
-      aria-busy={loading}
       disabled={loading}
       className={`flex h-11 w-full items-center justify-center gap-3 rounded-lg border border-slate-700 bg-white px-4 text-sm font-medium text-slate-900 shadow-sm transition-colors hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-purple-500 focus:ring-offset-2 focus:ring-offset-slate-900 disabled:pointer-events-none disabled:opacity-50 ${className}`}
       {...props}
@@ -24,7 +23,6 @@ function GoogleButton({
           xmlns="http://www.w3.org/2000/svg"
           fill="none"
           viewBox="0 0 24 24"
-          aria-hidden="true"
         >
           <circle
             className="opacity-25"
@@ -65,7 +63,7 @@ function GoogleButton({
           />
         </svg>
       )}
-      {children ? children : text}
+      {children || text}
     </button>
   )
 }

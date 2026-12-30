@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git ls-files)",
+      "Bash(more)",
+      "Bash(git status --short)",
+      "Bash(git show HEAD:README.md)",
+      "Bash(git show HEAD:backend/composer.json)",
+      "Bash(git show HEAD:frontend/package.json)",
+      "Bash(git show HEAD:.github/workflows/ci.yml)",
+      "Bash(dir /b \"C:\\\\laragon\\\\bin\")",
+      "Bash(dir /b \"C:\\\\laragon\\\\bin\\\\mysql\")",
+      "Bash(dir /b \"C:\\\\laragon\\\\bin\\\\redis\")",
+      "Bash(php artisan key:generate)",
+      "Bash(php artisan migrate)",
+      "Bash(php artisan test)",
+      "Bash(\"vendor\\\\bin\\\\pint\" --test)",
+      "Bash(\"vendor\\\\bin\\\\pint\")",
+      "Bash(cd \"D:\\\\Html and Css\\\\Watch Party\\\\backend\")",
+      "Bash(\"vendor\\\\bin\\\\pest\" \"tests\\\\Feature\\\\AuthTest.php\")"
+    ]
+  }
+}

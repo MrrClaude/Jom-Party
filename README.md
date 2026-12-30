@@ -10,7 +10,71 @@ See [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) for the full product and techni
 - **Frontend (`frontend/`):** React 19, TypeScript, Vite, Tailwind CSS v4, React Router, Laravel Echo + `pusher-js`, Vitest, oxlint, Prettier
 - **Data / Services:** MySQL 8, Redis (cache, queue, sessions)
 
-## Local Prerequisites
+## Running with Docker
+
+Docker runs the entire stack (React + Vite, Nginx + PHP-FPM, Reverb WebSockets, Queue worker, Scheduler, MySQL 8, and Redis) with one command—no manual PHP, MySQL, or Redis setup required.
+
+### Local Development (same ports as local setup)
+
+```bash
+# 1. Build and start all services in the background
+docker compose up -d --build
+
+# 2. Run database migrations (first time, or after new migrations)
+docker compose exec backend php artisan migrate
+```
+
+Open the app in your browser (use `localhost`, not `127.0.0.1`, so Sanctum cookies work):
+
+- **Frontend:** http://localhost:5173
+- **API:** http://localhost:8000 (health check: http://localhost:8000/up)
+- **WebSockets (Reverb):** ws://localhost:8080 (health check: http://localhost:8080/up)
+
+Useful Docker commands:
+
+```bash
+# View logs
+docker compose logs -f
+
+# Stop containers (keeps database data)
+docker compose down
+
+# Stop containers and wipe database/cache volumes
+docker compose down -v
+
+# Run backend tests (isolated SQLite test DB so your MySQL dev data stays intact)
+docker compose exec -e DB_CONNECTION=sqlite -e DB_DATABASE=database/testing.sqlite -e CACHE_STORE=array -e SESSION_DRIVER=array -e QUEUE_CONNECTION=sync -e BROADCAST_CONNECTION=null backend php artisan test
+
+# Run backend formatting check
+docker compose exec backend ./vendor/bin/pint --test
+
+# Run frontend lint, tests, and build inside the container
+docker compose exec frontend npm run lint
+docker compose exec frontend npm test
+docker compose exec frontend npm run build
+```
+
+### Production Build
+
+The production stack compiles the React app into static files, runs PHP-FPM with OPcache (no dev dependencies), and serves everything through a single Nginx entry point (frontend, `/api`, `/sanctum`, `/broadcasting`, `/storage`, and `/app` WebSockets on one domain).
+
+```bash
+# 1. Copy the Docker env template and fill in strong secrets + your domain
+cp .env.docker.example .env.docker
+
+# 2. Generate an APP_KEY if needed
+docker compose -f docker-compose.prod.yml --env-file .env.docker run --rm --no-deps backend php artisan key:generate --show
+
+# 3. Build and start the production stack
+docker compose -f docker-compose.prod.yml --env-file .env.docker up -d --build
+
+# 4. Run database migrations
+docker compose -f docker-compose.prod.yml --env-file .env.docker exec backend php artisan migrate --force
+```
+
+---
+
+## Local Prerequisites (Without Docker)
 
 - PHP 8.3+ with `pdo_mysql`, `gd`, `mbstring`, `openssl`, `curl`, `intl`, `zip`, `bcmath`, `sodium`
 - Composer 2.x

@@ -12,7 +12,7 @@ use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Laravel\Sanctum\HasApiTokens;
 
-#[Fillable(['name', 'email', 'password'])]
+#[Fillable(['name', 'email', 'password', 'google_id', 'provider'])]
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
 {
@@ -36,21 +36,30 @@ class User extends Authenticatable
     {
         $room = $this->ownedRooms()->create([
             'title' => $title,
-            'source_url' => $source_url,
-            'provider' => $provider,
         ]);
 
         $room->members()->create([
             'user_id' => $this->id,
+            'joined_at' => now(),
         ]);
 
-        return $room;
+        $room->playback()->create([
+            'provider' => $provider,
+            'source_url' => $source_url,
+            'position_ms' => 0,
+            'is_playing' => false,
+            'playback_rate' => 1.0,
+            'anchored_at' => (int) round(microtime(true) * 1000),
+            'version' => 1,
+        ]);
+
+        return $room->load('playback');
     }
 
     public function joinRoom(Room $room): void
     {
         $this->rooms()->syncWithoutDetaching([
-            $room->id => ['joined_at' => now()],
+            $room->id => ['joined_at' => now(), 'left_at' => null],
         ]);
     }
 
@@ -68,31 +77,39 @@ class User extends Authenticatable
 
     public function rooms(): BelongsToMany
     {
-        return $this->belongsToMany(Room::class, 'room_members', 'user_id', 'room_id')->withPivot('joined_at', 'left_at', 'banned_at')->withTimestamps();
+        return $this->belongsToMany(Room::class, 'room_members', 'user_id', 'room_id')
+            ->withPivot('joined_at', 'left_at', 'banned_at');
     }
 
     public function recentRooms(): BelongsToMany
     {
-        return $this->rooms()->whereNull('left_at')->whereNull('banned_at');
-    }
-
-    public function hasRole(string $role): bool
-    {
-        return $role === 'member';
+        return $this->rooms()
+            ->whereNull('rooms.closed_at')
+            ->whereNull('room_members.left_at')
+            ->whereNull('room_members.banned_at');
     }
 
     public function isMemberOf(Room $room): bool
     {
-        return $this->rooms()->where('room_id', $room->id)->exists();
+        return $this->rooms()
+            ->where('room_members.room_id', $room->id)
+            ->whereNull('room_members.left_at')
+            ->whereNull('room_members.banned_at')
+            ->exists();
     }
 
     public function isHostOf(Room $room): bool
     {
-        return $this->id === $room->host_id;
+        return (int) $this->id === (int) $room->host_id;
     }
 
     public function canViewRooms(): bool
     {
         return true;
+    }
+
+    public function scopeGoogleUser($query, string $googleId)
+    {
+        return $query->where('google_id', $googleId)->first();
     }
 }

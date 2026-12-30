@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Button } from '../components/ui/Button'
 import { Link } from '../components/ui/Link'
 import { Input } from '../components/ui/Input'
@@ -10,17 +10,16 @@ import { validatePassword, validatePasswordMatch } from '../lib/validation'
 export default function ResetPassword() {
   const [password, setPassword] = useState('')
   const [passwordConfirm, setPasswordConfirm] = useState('')
-  const [token, setToken] = useState<string | null>(null)
+  const token = useState<string | null>(() => {
+    const query = new URLSearchParams(window.location.search)
+    return query.get('token') ?? null
+  })[0];
   const [passwordError, setPasswordError] = useState<string | undefined>(undefined)
   const [confirmError, setConfirmError] = useState<string | undefined>(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
   const [isLoading, setIsLoading] = useState(false)
   const [completed, setCompleted] = useState(false)
 
-  useEffect(() => {
-    const query = new URLSearchParams(window.location.search)
-    setToken(query.get('token') ?? null)
-  }, [])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()

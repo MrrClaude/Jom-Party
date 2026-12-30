@@ -1,0 +1,14 @@
+{
+  "name": "movietogether-remote-browser",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "@livekit/rtc-node": "^0.13.10",
+    "express": "^4.21.2",
+    "playwright-core": "1.52.0"
+  }
+}

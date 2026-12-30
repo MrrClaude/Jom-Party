@@ -1,10 +1,13 @@
-import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Card } from '../components/ui/Card'
 import { Alert } from '../components/ui/Alert'
-import { request, ApiError } from '../api/client'
+import { request, ApiError, getApiOrigin } from '../api/client'
+import { GoogleButton } from '../components/ui/GoogleButton'
+import { useAuth } from '../hooks/useAuth'
+import type { AuthUser } from '../hooks/useAuthContext'
 import {
   validateEmail,
   validatePassword,
@@ -12,8 +15,24 @@ import {
   validatePasswordMatch,
 } from '../lib/validation'
 
+function getGoogleRedirectUrl(): string {
+  return `${getApiOrigin()}/api/auth/google/redirect`
+}
+
+function getSafeReturnPath(raw: string | null): string {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) {
+    return '/dashboard'
+  }
+  if (raw.startsWith('/login') || raw.startsWith('/register')) {
+    return '/dashboard'
+  }
+  return raw
+}
+
 export default function Register() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const { setUser, isAuthenticated, isLoading: authLoading } = useAuth()
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -23,6 +42,17 @@ export default function Register() {
   const [passwordError, setPasswordError] = useState<string | undefined>(undefined)
   const [confirmError, setConfirmError] = useState<string | undefined>(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false)
+
+  const returnPath = getSafeReturnPath(searchParams.get('return'))
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      navigate(returnPath, { replace: true })
+    }
+  }, [authLoading, isAuthenticated, navigate, returnPath])
+
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -38,8 +68,9 @@ export default function Register() {
     if (nErr || eErr || pErr || cErr) {
       return
     }
+    setIsSubmitting(true)
     try {
-      await request('/auth/register', {
+      const response = await request<{ user?: AuthUser }>('/auth/register', {
         method: 'POST',
         body: JSON.stringify({
           name,
@@ -48,13 +79,20 @@ export default function Register() {
           password_confirmation: passwordConfirm,
         }),
       })
-      navigate('/verify-email')
+      if (response.user) {
+        setUser(response.user)
+        navigate(returnPath, { replace: true })
+      } else {
+        navigate('/verify-email')
+      }
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message)
       } else {
         setError('Something went wrong. Please try again.')
       }
+    } finally {
+      setIsSubmitting(false)
     }
   }
 
@@ -117,9 +155,40 @@ export default function Register() {
                   autoComplete="new-password"
                   error={confirmError}
                 />
-                <Button type="submit" className="w-full">
+                <Button type="submit" className="w-full" isLoading={isSubmitting}>
                   Create account
                 </Button>
+                <p className="text-center text-sm text-slate-400">
+                  Already have an account?{' '}
+                  <Link
+                    to={
+                      returnPath !== '/dashboard'
+                        ? `/login?return=${encodeURIComponent(returnPath)}`
+                        : '/login'
+                    }
+                    className="text-purple-400 hover:text-purple-300"
+                  >
+                    Sign in
+                  </Link>
+                </p>
+                <div className="relative mt-4">
+                  <div className="absolute inset-0 flex items-center">
+                    <span className="w-full border-t border-slate-800"></span>
+                  </div>
+                  <div className="relative flex justify-center text-xs uppercase">
+                    <span className="bg-[#0f0f13] px-2 text-slate-400">Or continue with</span>
+                  </div>
+                </div>
+                <GoogleButton
+                  loading={isGoogleLoading}
+                  onClick={() => {
+                    setIsGoogleLoading(true)
+                    window.location.assign(getGoogleRedirectUrl())
+                  }}
+                  className="w-full"
+                >
+                  Continue with Google
+                </GoogleButton>
               </div>
             </div>
           </Card>

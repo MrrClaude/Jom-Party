@@ -13,7 +13,7 @@ class LoginController extends Controller
     {
         $validated = $request->validated();
 
-        if (! Auth::attempt([
+        if (! Auth::guard('web')->attempt([
             'email' => $validated['email'],
             'password' => $validated['password'],
         ])) {
@@ -22,17 +22,14 @@ class LoginController extends Controller
             ], 401);
         }
 
-        $user = Auth::user();
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
+
+        $user = Auth::guard('web')->user();
 
         return response()->json([
             'user' => $user->only(['id', 'name', 'email', 'avatar_path']),
         ]);
-    }
-
-    public function logout(Request $request): JsonResponse
-    {
-        Auth::logout();
-
-        return response()->json(['message' => 'Logged out successfully']);
     }
 }
