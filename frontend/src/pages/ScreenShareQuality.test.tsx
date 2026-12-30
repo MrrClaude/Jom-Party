@@ -346,11 +346,12 @@ describe('Screen Sharing Quality, Adaptive Controls & Viewer Experience', () => 
     expect(videoSenders[0].params.degradationPreference).toBe('maintain-resolution')
     expect(videoSenders[0].params.encodings[0].maxFramerate).toBe(30)
 
-    // Live 1080p quality badge is displayed and voice chat remains active
+    // Live 1080p quality badge is displayed, playback/guest control is hidden during screen share, and voice chat remains active
     expect(screen.getByLabelText('Screen share quality')).toHaveTextContent(/1080p/i)
+    expect(screen.queryByRole('heading', { name: /guest control|playback control/i })).not.toBeInTheDocument()
     expect(screen.getByText('Auto-connected')).toBeInTheDocument()
 
-    // Stop sharing cleans up screen tracks while preserving voice chat
+    // Stop sharing cleans up screen tracks, restores playback/guest control, and preserves voice chat
     const stopButtons = screen.getAllByRole('button', { name: /stop (tab )?shar/i })
     fireEvent.click(stopButtons[0])
 
@@ -358,6 +359,7 @@ describe('Screen Sharing Quality, Adaptive Controls & Viewer Experience', () => 
       expect(sharedVideoTrack.stopped).toBe(true)
       expect(sharedAudioTrack.stopped).toBe(true)
     })
+    expect(await screen.findByRole('heading', { name: /guest control/i })).toBeInTheDocument()
     expect(screen.getByText('Auto-connected')).toBeInTheDocument()
   })
 
@@ -495,6 +497,7 @@ describe('Screen Sharing Quality, Adaptive Controls & Viewer Experience', () => 
     expect(videoEl).toBeInTheDocument()
     expect(videoEl.muted).toBe(false)
     expect(screen.queryByRole('button', { name: /tap to play & unmute/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: /playback control|guest control/i })).not.toBeInTheDocument()
     expect(screen.getByLabelText('Screen share quality')).toHaveTextContent(/1080p/i)
     expect(screen.getByRole('button', { name: /fullscreen/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /^reconnect$/i })).toBeInTheDocument()

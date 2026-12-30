@@ -2466,22 +2466,24 @@ export function WatchRoom() {
                 )}
               </section>
 
-              {/* 3. Discord-style Guest Control */}
-              <div className="border-t border-slate-800/80 pt-4">
-                <GuestControlPanel
-                  isHost={room.is_host}
-                  isClosed={isClosed}
-                  currentUserId={user?.id !== undefined ? Number(user.id) : undefined}
-                  controlState={controlState}
-                  busyAction={busyAction}
-                  error={controlError}
-                  onToggleEnabled={(enabled) => void handleToggleGuestControl(enabled)}
-                  onRequestControl={() => void handleRequestControl()}
-                  onApproveRequest={(id) => void handleApproveControl(id)}
-                  onRejectRequest={(id) => void handleRejectControl(id)}
-                  onRevokeControl={() => void handleRevokeControl()}
-                />
-              </div>
+              {/* 3. Discord-style Guest Control (only relevant for native synced playback, hidden during screen share) */}
+              {!room.screen_sharing_active && !screenShare.isSharingLocally && (
+                <div className="border-t border-slate-800/80 pt-4">
+                  <GuestControlPanel
+                    isHost={room.is_host}
+                    isClosed={isClosed}
+                    currentUserId={user?.id !== undefined ? Number(user.id) : undefined}
+                    controlState={controlState}
+                    busyAction={busyAction}
+                    error={controlError}
+                    onToggleEnabled={(enabled) => void handleToggleGuestControl(enabled)}
+                    onRequestControl={() => void handleRequestControl()}
+                    onApproveRequest={(id) => void handleApproveControl(id)}
+                    onRejectRequest={(id) => void handleRejectControl(id)}
+                    onRevokeControl={() => void handleRevokeControl()}
+                  />
+                </div>
+              )}
 
               {/* 4. Discord-style Host Controls */}
               {room.is_host && (
