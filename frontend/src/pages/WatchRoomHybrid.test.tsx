@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetCsrfCookie } from '../api/client'
@@ -101,6 +101,19 @@ describe('WatchRoom lightweight hybrid architecture', () => {
     expect(screen.getByText(/host tab share mode/i)).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: /voice chat/i })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /join voice/i })).toBeInTheDocument()
+
+    // Discord-style Input & Output volume popovers open and update sliders cleanly
+    fireEvent.click(screen.getByRole('button', { name: /input volume settings/i }))
+    const inputSlider = screen.getByRole('slider', { name: /^input volume$/i }) as HTMLInputElement
+    expect(inputSlider).toBeInTheDocument()
+    fireEvent.change(inputSlider, { target: { value: '150' } })
+    expect(screen.getByText('150%')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /output volume settings/i }))
+    const outputSlider = screen.getByRole('slider', { name: /^output volume$/i }) as HTMLInputElement
+    expect(outputSlider).toBeInTheDocument()
+    fireEvent.change(outputSlider, { target: { value: '75' } })
+    expect(screen.getByText('75%')).toBeInTheDocument()
   })
 
   it('keeps an approved guest read-only on non-native websites (no tab share or website navigation buttons)', async () => {

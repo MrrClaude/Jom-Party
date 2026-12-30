@@ -1741,9 +1741,9 @@ export function WatchRoom() {
       reverbConnected={connectionState === 'connected'}
       signalTrigger={voiceSignalTrigger}
     >
-    <div className="min-h-screen bg-[#0f0f13] py-6">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
-        <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800 pb-5">
+    <div className="min-h-screen bg-[#0f0f13] py-3 lg:py-4">
+      <div className="w-full px-3 sm:px-4 lg:px-5 space-y-4">
+        <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-slate-800 pb-3.5">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white break-words">
@@ -1941,10 +1941,10 @@ export function WatchRoom() {
         {actionError && <Alert type="error">{actionError}</Alert>}
         {actionSuccess && <Alert type="success">{actionSuccess}</Alert>}
 
-        {/* Discord-style layout: Left Sidebar + Right Video Stage (Mobile: Video Stage on top) */}
-        <div className="flex flex-col lg:flex-row gap-5 items-start">
-          <aside className="order-2 lg:order-1 w-full lg:w-[300px] lg:shrink-0 lg:sticky lg:top-20 rounded-2xl border border-slate-800/90 bg-[#14151a] overflow-hidden flex flex-col lg:h-[calc(100vh-13.5rem)] lg:min-h-[460px]">
-            <div className="flex-1 overflow-y-auto p-3 space-y-5">
+        {/* Discord-style full-width layout: Left Sidebar (hidden scrollbar) + Right Video Stage (Mobile: Video Stage on top) */}
+        <div className="flex flex-col lg:flex-row gap-4 items-start">
+          <aside className="order-2 lg:order-1 w-full lg:w-[290px] xl:w-[300px] lg:shrink-0 lg:sticky lg:top-20 rounded-2xl border border-slate-800/90 bg-[#14151a] flex flex-col lg:h-[calc(100vh-11.5rem)] lg:min-h-[460px]">
+            <div className="flex-1 overflow-y-auto scrollbar-none rounded-t-2xl p-3 space-y-5">
               {/* 1. Discord-style Voice Channel */}
               <VoiceChat isClosed={isClosed} />
 
