@@ -281,12 +281,19 @@ describe('Personal Voice Blocking (receiver-side per-user & per-room)', () => {
     expect(audioB.muted).toBe(false)
     expect(audioC.muted).toBe(false)
 
-    // A can block B and C, NEVER themselves, and never sees owner-only room-wide Block Voice
-    expect(screen.queryByRole('button', { name: /block member a for me/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^block voice$/i })).not.toBeInTheDocument()
+    // A can mute B and C for themselves, NEVER themselves, and NEVER sees owner-only "Mute for everyone" or "More actions"
+    expect(screen.queryByRole('button', { name: /mute member a for me/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /mute .* for everyone/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /more actions/i })).not.toBeInTheDocument()
 
-    // A clicks "Block for me" on Member B
-    fireEvent.click(screen.getByRole('button', { name: /block member b for me/i }))
+    // Hovering Mute for me displays tooltip "Mute for me / Only you stop hearing them"
+    const muteBForMe = screen.getByRole('button', { name: /mute member b for me/i })
+    fireEvent.mouseEnter(muteBForMe)
+    expect(screen.getByText('Mute for me')).toBeInTheDocument()
+    expect(screen.getByText('Only you stop hearing them')).toBeInTheDocument()
+
+    // A clicks "Mute for me" on Member B
+    fireEvent.click(muteBForMe)
 
     // Immediately silences B's incoming track & audio element on A's device ONLY; C remains audible; B is NOT disconnected
     expect(audioB.muted).toBe(true)
@@ -297,8 +304,8 @@ describe('Personal Voice Blocking (receiver-side per-user & per-room)', () => {
     expect(trackFromC.enabled).toBe(true)
     expect(serverModSpy).not.toHaveBeenCalled()
 
-    // Clear blocked indicator & separate "Blocked by me" list are displayed
-    expect(screen.getByText('Blocked for me')).toBeInTheDocument()
+    // Clear muted indicator & separate "Blocked by me" list are displayed
+    expect(screen.getByText('Muted for me')).toBeInTheDocument()
     expect(screen.getByText('Blocked by me (1)')).toBeInTheDocument()
     expect(
       screen.getByText(/only affects what you hear\. other members can still hear them\./i),
@@ -343,14 +350,14 @@ describe('Personal Voice Blocking (receiver-side per-user & per-room)', () => {
     expect(rejoinedTrackB.enabled).toBe(false)
     expect(screen.getByText('Blocked by me (1)')).toBeInTheDocument()
 
-    // A unblocks B -> immediately restores B's voice without refresh!
-    fireEvent.click(screen.getByRole('button', { name: /unblock member b for me/i }))
+    // A unmutes B for themselves -> immediately restores B's voice without refresh!
+    fireEvent.click(screen.getByRole('button', { name: /unmute member b for me/i }))
     expect(rejoinedAudioB.muted).toBe(false)
     expect(rejoinedTrackB.enabled).toBe(true)
     expect(screen.queryByText('Blocked by me (1)')).not.toBeInTheDocument()
 
-    // Re-block B in ROOM1, then verify Member C in ROOM1 and Member A in ROOM2 are NOT affected!
-    fireEvent.click(screen.getByRole('button', { name: /block member b for me/i }))
+    // Re-mute B in ROOM1, then verify Member C in ROOM1 and Member A in ROOM2 are NOT affected!
+    fireEvent.click(screen.getByRole('button', { name: /mute member b for me/i }))
     r2.unmount()
     pcsByOrder.length = 0
     document.querySelectorAll('audio[data-voice-peer]').forEach((el) => el.remove())

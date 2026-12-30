@@ -235,27 +235,36 @@ describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
 
     expect(await screen.findByText('Alex Member')).toBeInTheDocument()
 
-    // Only one Block Voice button (for Alex, never for Room Owner themselves)
-    const blockButtons = screen.getAllByRole('button', { name: /block voice/i })
+    // Only one owner Mute for everyone button (for Alex, never for Room Owner themselves)
+    const blockButtons = screen.getAllByRole('button', { name: /mute .* for everyone/i })
     expect(blockButtons).toHaveLength(1)
 
-    // Clicking Block Voice opens confirmation before calling API
+    // Hovering Mute for everyone displays the clear tooltip
+    fireEvent.mouseEnter(blockButtons[0])
+    expect(screen.getByText('Mute for everyone')).toBeInTheDocument()
+    expect(screen.getByText('Nobody can hear them')).toBeInTheDocument()
+
+    // Clicking Mute for everyone opens confirmation before calling API
     fireEvent.click(blockButtons[0])
     expect(screen.getByText(/disable alex member/i)).toBeInTheDocument()
     expect(patchPayloads).toHaveLength(0)
 
-    // Confirming sends PATCH { blocked: true } and shows Voice blocked + Unblock Voice
-    fireEvent.click(screen.getByRole('button', { name: /confirm block/i }))
+    // Confirming sends PATCH { blocked: true } and shows Voice blocked + Unmute for everyone
+    fireEvent.click(screen.getByRole('button', { name: /confirm mute for everyone/i }))
 
     await waitFor(() => {
       expect(patchPayloads).toHaveLength(1)
     })
     expect(patchPayloads[0].body).toEqual({ blocked: true })
     expect(await screen.findByText('Voice blocked')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /unblock voice/i })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /unmute alex member for everyone/i }),
+    ).toBeInTheDocument()
 
-    // Clicking Unblock Voice sends PATCH { blocked: false } and immediately updates UI
-    fireEvent.click(screen.getByRole('button', { name: /unblock voice/i }))
+    // Clicking Unmute for everyone sends PATCH { blocked: false } and immediately updates UI
+    fireEvent.click(
+      screen.getByRole('button', { name: /unmute alex member for everyone/i }),
+    )
 
     await waitFor(() => {
       expect(patchPayloads).toHaveLength(2)
@@ -264,7 +273,9 @@ describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
     await waitFor(() => {
       expect(screen.queryByText('Voice blocked')).not.toBeInTheDocument()
     })
-    expect(screen.getByRole('button', { name: /block voice/i })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /mute alex member for everyone/i }),
+    ).toBeInTheDocument()
   })
 
   it('never shows moderation controls to normal members and displays the exact blocked message after reload', async () => {
@@ -329,9 +340,16 @@ describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
     expect(screen.getByText('Mic blocked by owner')).toBeInTheDocument()
     expect(screen.getByText('Voice blocked')).toBeInTheDocument()
 
-    // Normal members must NEVER see moderation buttons
-    expect(screen.queryByRole('button', { name: /block voice/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /unblock voice/i })).not.toBeInTheDocument()
+    // Normal members must NEVER see room-wide owner moderation buttons or More actions
+    expect(
+      screen.queryByRole('button', { name: /mute .* for everyone/i }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /unmute .* for everyone/i }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /more actions/i }),
+    ).not.toBeInTheDocument()
   })
 
   it('prevents mic capture while blocked (including device switching), keeps listen-only voice active, and requires manual unmute after unblock', async () => {
