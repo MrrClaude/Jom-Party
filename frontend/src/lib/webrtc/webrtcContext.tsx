@@ -28,6 +28,7 @@ interface VoicePeerDTO {
   name: string
   avatar: string
   is_host?: boolean
+  voice_blocked?: boolean
 }
 
 interface VoicePeersResponse {
@@ -54,6 +55,8 @@ interface WebRTCProviderProps {
   isClosed?: boolean
   reverbConnected?: boolean
   signalTrigger?: number
+  initialVoiceBlocked?: boolean
+  blockedUserIds?: number[]
   children: React.ReactNode
 }
 
@@ -97,6 +100,8 @@ export function WebRTCProvider({
   isClosed = false,
   reverbConnected = false,
   signalTrigger = 0,
+  initialVoiceBlocked = false,
+  blockedUserIds = [],
   children,
 }: WebRTCProviderProps) {
   const { user } = useAuth()
@@ -113,8 +118,12 @@ export function WebRTCProvider({
     'setSinkId' in HTMLMediaElement.prototype
 
   const [participants, setParticipants] = useState<VoiceParticipant[]>([])
-  const [isMuted, setIsMuted] = useState(false)
+  const [isMuted, setIsMuted] = useState(initialVoiceBlocked)
   const [isDeafened, setIsDeafened] = useState(false)
+  const [isVoiceBlocked, setIsVoiceBlocked] = useState(initialVoiceBlocked)
+  const [voiceUnblockedNotice, setVoiceUnblockedNotice] = useState<
+    string | null
+  >(null)
   const [isConnected, setIsConnected] = useState(false)
   const [connectedPeerCount, setConnectedPeerCount] = useState(0)
   const [joined, setJoined] = useState(false)
@@ -143,11 +152,13 @@ export function WebRTCProvider({
   const offerSentAtRef = useRef<Map<number, number>>(new Map())
   const pendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
   const remoteAudiosRef = useRef<Map<number, AudioElementWithSink>>(new Map())
+  const blockedPeersRef = useRef<Set<number>>(new Set(blockedUserIds))
+  const isVoiceBlockedRef = useRef<boolean>(initialVoiceBlocked)
   const meterTimerRef = useRef<number | null>(null)
   const turnRef = useRef<TurnConfig | null>(null)
   const deafenedRef = useRef(false)
   const joinedRef = useRef(false)
-  const mutedRef = useRef(false)
+  const mutedRef = useRef(initialVoiceBlocked)
   const inputVolumeRef = useRef(1)
   const outputVolumeRef = useRef(1)
   const selectedInputIdRef = useRef('default')
@@ -158,6 +169,9 @@ export function WebRTCProvider({
   const pollSignalsRef = useRef<(() => Promise<void>) | null>(null)
   const initDenoiserRef = useRef<
     ((rawStream: MediaStream, mode: NoiseSuppressionMode) => Promise<void>) | null
+  >(null)
+  const initiateOfferRef = useRef<
+    ((peerId: number, forceReset?: boolean) => Promise<void>) | null
   >(null)
 
   useEffect(() => {
@@ -187,7 +201,7 @@ export function WebRTCProvider({
 
       const data = new Uint8Array(analyser.frequencyBinCount)
       meterTimerRef.current = window.setInterval(() => {
-        if (!joinedRef.current || mutedRef.current) {
+        if (!joinedRef.current || mutedRef.current || isVoiceBlockedRef.current) {
           setMicLevel(0)
           return
         }
@@ -213,17 +227,28 @@ export function WebRTCProvider({
     }
   }, [stopMeter])
 
+  const stopLocalMicrophone = useCallback(() => {
+    disposeDenoiser()
+    activeOutgoingStreamRef.current = null
+    if (rawMicStreamRef.current) {
+      rawMicStreamRef.current.getTracks().forEach((t) => t.stop())
+      rawMicStreamRef.current = null
+    }
+  }, [disposeDenoiser])
+
   const replaceOutgoingAudioTrackOnPeers = useCallback(
-    async (track: MediaStreamTrack | undefined) => {
-      if (!track) return
-      track.enabled = !mutedRef.current
+    async (track: MediaStreamTrack | null | undefined) => {
+      const effectiveTrack = isVoiceBlockedRef.current ? null : (track ?? null)
+      if (effectiveTrack) {
+        effectiveTrack.enabled = !mutedRef.current
+      }
       await Promise.all(
         Array.from(pcsRef.current.values()).map(async (pc) => {
           const sender = pc
             .getSenders()
-            .find((s) => s.track?.kind === 'audio')
+            .find((s) => s.track?.kind === 'audio' || s.track === null)
           if (sender && typeof sender.replaceTrack === 'function') {
-            await sender.replaceTrack(track).catch(() => {})
+            await sender.replaceTrack(effectiveTrack).catch(() => {})
           }
         }),
       )
@@ -231,16 +256,13 @@ export function WebRTCProvider({
     [],
   )
 
-  /**
-   * Lazy-initialize DeepFilterNet3 -> DTLN -> Browser noise suppression on an
-   * active microphone stream and seamlessly hot-swap the track on all peers.
-   */
   const initDenoiserForStream = useCallback(
     async (rawStream: MediaStream, mode: NoiseSuppressionMode) => {
+      if (isVoiceBlockedRef.current) return
+
       const generation = denoiserGenerationRef.current + 1
       denoiserGenerationRef.current = generation
 
-      // Dispose previous denoiser session cleanly before creating a new one
       stopMeter()
       if (denoiserSessionRef.current) {
         denoiserSessionRef.current.dispose()
@@ -248,7 +270,6 @@ export function WebRTCProvider({
       }
 
       const rawTrack = rawStream.getAudioTracks()[0]
-      // Adjust raw mic constraints so echoCancellation stays ON and browser NS only runs when needed (no double NS)
       if (rawTrack && typeof rawTrack.applyConstraints === 'function') {
         const constraints = buildMicConstraintsForMode(mode)
         await rawTrack
@@ -270,11 +291,11 @@ export function WebRTCProvider({
           }
         },
         onOverload: () => {
-          // If DeepFilterNet3 overloads a low-power Android device in Auto mode, auto-fallback to DTLN
           if (
             denoiserGenerationRef.current === generation &&
             noiseModeRef.current === 'auto' &&
             joinedRef.current &&
+            !isVoiceBlockedRef.current &&
             rawMicStreamRef.current
           ) {
             void initDenoiserRef.current?.(rawMicStreamRef.current, 'dtln')
@@ -282,15 +303,17 @@ export function WebRTCProvider({
         },
       })
 
-      // Discard if user left voice or switched mic/mode while model was loading
-      if (denoiserGenerationRef.current !== generation || !joinedRef.current) {
+      if (
+        denoiserGenerationRef.current !== generation ||
+        !joinedRef.current ||
+        isVoiceBlockedRef.current
+      ) {
         session.dispose()
         return
       }
 
       denoiserSessionRef.current = session
 
-      // If AI mode fell back to browser-native NS, ensure browser NS is enabled on the raw mic track
       if (
         session.activeEngine === 'browser' &&
         rawTrack &&
@@ -307,7 +330,7 @@ export function WebRTCProvider({
 
       const outgoingStream = session.outputStream
       outgoingStream.getAudioTracks().forEach((track) => {
-        track.enabled = !mutedRef.current
+        track.enabled = !mutedRef.current && !isVoiceBlockedRef.current
       })
       activeOutgoingStreamRef.current = outgoingStream
 
@@ -320,6 +343,204 @@ export function WebRTCProvider({
   useEffect(() => {
     initDenoiserRef.current = initDenoiserForStream
   }, [initDenoiserForStream])
+
+  const removeRemoteAudio = useCallback((peerId: number) => {
+    const audio = remoteAudiosRef.current.get(peerId)
+    if (audio) {
+      audio.muted = true
+      audio.pause()
+      audio.srcObject = null
+      audio.remove()
+      remoteAudiosRef.current.delete(peerId)
+    }
+  }, [])
+
+  const cleanupPeer = useCallback(
+    (peerId: number) => {
+      const pc = pcsRef.current.get(peerId)
+      if (pc) {
+        try {
+          pc.close()
+        } catch {}
+        pcsRef.current.delete(peerId)
+      }
+      offerSentAtRef.current.delete(peerId)
+      pendingIceRef.current.delete(peerId)
+      removeRemoteAudio(peerId)
+    },
+    [removeRemoteAudio],
+  )
+
+  const cleanupAll = useCallback(() => {
+    stopLocalMicrophone()
+    pcsRef.current.forEach((pc) => {
+      try {
+        pc.close()
+      } catch {}
+    })
+    pcsRef.current.clear()
+    offerSentAtRef.current.clear()
+    pendingIceRef.current.clear()
+
+    remoteAudiosRef.current.forEach((audio) => {
+      audio.muted = true
+      audio.pause()
+      audio.srcObject = null
+      audio.remove()
+    })
+    remoteAudiosRef.current.clear()
+
+    pollingInFlightRef.current = false
+    pollAgainRef.current = false
+    joinedRef.current = false
+    setJoined(false)
+    setIsConnected(false)
+    setConnectedPeerCount(0)
+    setIsMuted(isVoiceBlockedRef.current)
+    setIsDeafened(false)
+    setAudioBlocked(false)
+    setConnectionStatus('disconnected')
+    setParticipants([])
+    setAudioDiagnostics({
+      ...DEFAULT_AUDIO_DIAGNOSTICS,
+      mode: noiseModeRef.current,
+    })
+  }, [stopLocalMicrophone])
+
+  const syncConnectionSummary = useCallback(() => {
+    const connectedIds = new Set<number>()
+    pcsRef.current.forEach((pc, peerId) => {
+      if (
+        pc.connectionState === 'connected' ||
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed'
+      ) {
+        connectedIds.add(peerId)
+      }
+    })
+    setConnectedPeerCount(connectedIds.size)
+    setParticipants((prev) =>
+      prev.map((p) => {
+        const pid = Number(p.id)
+        return {
+          ...p,
+          connected: p.isSelf || connectedIds.has(pid),
+          voiceBlocked: p.isSelf
+            ? isVoiceBlockedRef.current
+            : blockedPeersRef.current.has(pid),
+        }
+      }),
+    )
+    if (joinedRef.current) {
+      setIsConnected(connectedIds.size > 0)
+      setConnectionStatus(connectedIds.size > 0 ? 'connected' : 'connecting')
+    }
+  }, [])
+
+  /**
+   * Apply authoritative server voice-block state changes immediately to
+   * both the blocked user and all other participants' existing peer connections.
+   */
+  const applyVoiceModerationState = useCallback(
+    (nextBlockedSet: Set<number>, selfBlocked: boolean) => {
+      const prevSelfBlocked = isVoiceBlockedRef.current
+      const prevBlockedSet = blockedPeersRef.current
+
+      blockedPeersRef.current = nextBlockedSet
+      isVoiceBlockedRef.current = selfBlocked
+      setIsVoiceBlocked(selfBlocked)
+
+      // 1. Self became blocked: immediately kill microphone transmission & switch peers to recvonly
+      if (selfBlocked && !prevSelfBlocked) {
+        setVoiceUnblockedNotice(null)
+        mutedRef.current = true
+        setIsMuted(true)
+        stopLocalMicrophone()
+
+        if (joinedRef.current) {
+          void replaceOutgoingAudioTrackOnPeers(null)
+          // Renegotiate all existing peers as receive-only so we keep hearing everyone
+          const peerIds = Array.from(pcsRef.current.keys())
+          for (const pid of peerIds) {
+            void initiateOfferRef.current?.(pid, true)
+          }
+        }
+      }
+
+      // 2. Self became unblocked: keep microphone MUTED (do NOT auto-unmute!) and let user unmute manually
+      if (!selfBlocked && prevSelfBlocked) {
+        mutedRef.current = true
+        setIsMuted(true)
+        setVoiceUnblockedNotice(
+          'The room owner re-enabled your microphone. Click Unmute when you are ready to talk.',
+        )
+      }
+
+      // 3. Other peers changed moderation state (receiver-side enforcement on existing connections)
+      if (joinedRef.current) {
+        const allAffected = new Set<number>([
+          ...prevBlockedSet,
+          ...nextBlockedSet,
+        ])
+        allAffected.forEach((pid) => {
+          if (localUserId !== null && pid === localUserId) return
+          const wasBlocked = prevBlockedSet.has(pid)
+          const nowBlocked = nextBlockedSet.has(pid)
+          if (wasBlocked === nowBlocked) return
+
+          if (nowBlocked) {
+            // Immediately drop & silence any inbound audio from newly blocked peer
+            removeRemoteAudio(pid)
+            // Recreate connection as sendonly so blocked peer still hears us but cannot send RTP audio
+            if (pcsRef.current.has(pid)) {
+              void initiateOfferRef.current?.(pid, true)
+            }
+          } else {
+            // Peer unblocked: renegotiate back to sendrecv so we can hear them once they manually unmute
+            if (pcsRef.current.has(pid) && localUserId !== null && localUserId > pid) {
+              void initiateOfferRef.current?.(pid, true)
+            }
+          }
+        })
+      }
+
+      syncConnectionSummary()
+    },
+    [
+      localUserId,
+      removeRemoteAudio,
+      replaceOutgoingAudioTrackOnPeers,
+      stopLocalMicrophone,
+      syncConnectionSummary,
+    ],
+  )
+
+  // Synchronize external moderation state from WatchRoom (room payload + Reverb VoiceModerationUpdated)
+  const blockedIdsKey = blockedUserIds
+    .map(Number)
+    .sort((a, b) => a - b)
+    .join(',')
+
+  useEffect(() => {
+    let cancelled = false
+    const nextSet = new Set<number>(
+      blockedIdsKey ? blockedIdsKey.split(',').map(Number) : [],
+    )
+    const selfBlocked =
+      Boolean(initialVoiceBlocked) ||
+      (localUserId !== null && nextSet.has(localUserId))
+    if (selfBlocked && localUserId !== null) {
+      nextSet.add(localUserId)
+    }
+    queueMicrotask(() => {
+      if (!cancelled) {
+        applyVoiceModerationState(nextSet, selfBlocked)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [applyVoiceModerationState, blockedIdsKey, initialVoiceBlocked, localUserId])
 
   const refreshAudioDevices = useCallback(async () => {
     if (
@@ -391,91 +612,6 @@ export function WebRTCProvider({
     }
   }, [refreshAudioDevices])
 
-  const cleanupPeer = useCallback((peerId: number) => {
-    const pc = pcsRef.current.get(peerId)
-    if (pc) {
-      try {
-        pc.close()
-      } catch {}
-      pcsRef.current.delete(peerId)
-    }
-    offerSentAtRef.current.delete(peerId)
-    pendingIceRef.current.delete(peerId)
-
-    const audio = remoteAudiosRef.current.get(peerId)
-    if (audio) {
-      audio.pause()
-      audio.srcObject = null
-      audio.remove()
-      remoteAudiosRef.current.delete(peerId)
-    }
-  }, [])
-
-  const cleanupAll = useCallback(() => {
-    disposeDenoiser()
-    pcsRef.current.forEach((pc) => {
-      try {
-        pc.close()
-      } catch {}
-    })
-    pcsRef.current.clear()
-    offerSentAtRef.current.clear()
-    pendingIceRef.current.clear()
-
-    remoteAudiosRef.current.forEach((audio) => {
-      audio.pause()
-      audio.srcObject = null
-      audio.remove()
-    })
-    remoteAudiosRef.current.clear()
-
-    activeOutgoingStreamRef.current = null
-    if (rawMicStreamRef.current) {
-      rawMicStreamRef.current.getTracks().forEach((track) => track.stop())
-      rawMicStreamRef.current = null
-    }
-
-    pollingInFlightRef.current = false
-    pollAgainRef.current = false
-    joinedRef.current = false
-    setJoined(false)
-    setIsConnected(false)
-    setConnectedPeerCount(0)
-    setIsMuted(false)
-    setIsDeafened(false)
-    setAudioBlocked(false)
-    setConnectionStatus('disconnected')
-    setParticipants([])
-    setAudioDiagnostics({
-      ...DEFAULT_AUDIO_DIAGNOSTICS,
-      mode: noiseModeRef.current,
-    })
-  }, [disposeDenoiser])
-
-  const syncConnectionSummary = useCallback(() => {
-    const connectedIds = new Set<number>()
-    pcsRef.current.forEach((pc, peerId) => {
-      if (
-        pc.connectionState === 'connected' ||
-        pc.iceConnectionState === 'connected' ||
-        pc.iceConnectionState === 'completed'
-      ) {
-        connectedIds.add(peerId)
-      }
-    })
-    setConnectedPeerCount(connectedIds.size)
-    setParticipants((prev) =>
-      prev.map((p) => ({
-        ...p,
-        connected: p.isSelf || connectedIds.has(Number(p.id)),
-      })),
-    )
-    if (joinedRef.current) {
-      setIsConnected(connectedIds.size > 0)
-      setConnectionStatus(connectedIds.size > 0 ? 'connected' : 'connecting')
-    }
-  }, [])
-
   const sendSignal = useCallback(
     async (
       to: number,
@@ -496,16 +632,41 @@ export function WebRTCProvider({
       const existing = pcsRef.current.get(peerId)
       if (existing) return existing
 
-      const stream = activeOutgoingStreamRef.current ?? rawMicStreamRef.current
-      if (!stream) return null
+      const selfBlocked = isVoiceBlockedRef.current
+      const peerBlocked = blockedPeersRef.current.has(peerId)
+      const stream = selfBlocked
+        ? null
+        : (activeOutgoingStreamRef.current ?? rawMicStreamRef.current)
+
+      if (!selfBlocked && !stream && !joinedRef.current) return null
 
       const pc = new RTCPeerConnection({
         iceServers: buildIceServers(turnRef.current),
       })
       pcsRef.current.set(peerId, pc)
 
-      for (const track of stream.getTracks()) {
-        pc.addTrack(track, stream)
+      if (selfBlocked || !stream) {
+        // Blocked member stays connected in receive-only mode (hears others, sends nothing)
+        if (typeof pc.addTransceiver === 'function') {
+          pc.addTransceiver('audio', { direction: 'recvonly' })
+        }
+      } else if (peerBlocked) {
+        // Honest peer connecting to a blocked member: sendonly (blocked member hears us, cannot send back)
+        const track = stream.getAudioTracks()[0]
+        if (track && typeof pc.addTransceiver === 'function') {
+          pc.addTransceiver(track, {
+            direction: 'sendonly',
+            streams: [stream],
+          })
+        } else {
+          for (const t of stream.getTracks()) {
+            pc.addTrack(t, stream)
+          }
+        }
+      } else {
+        for (const track of stream.getTracks()) {
+          pc.addTrack(track, stream)
+        }
       }
 
       pc.onicecandidate = (event) => {
@@ -522,6 +683,14 @@ export function WebRTCProvider({
       }
 
       pc.ontrack = (event) => {
+        // Receiver-side enforcement: never play audio from a voice-blocked peer
+        if (blockedPeersRef.current.has(peerId)) {
+          event.track.enabled = false
+          removeRemoteAudio(peerId)
+          syncConnectionSummary()
+          return
+        }
+
         let audio = remoteAudiosRef.current.get(peerId)
         if (!audio) {
           audio = document.createElement('audio') as AudioElementWithSink
@@ -581,7 +750,7 @@ export function WebRTCProvider({
 
       return pc
     },
-    [cleanupPeer, sendSignal, syncConnectionSummary],
+    [cleanupPeer, removeRemoteAudio, sendSignal, syncConnectionSummary],
   )
 
   const initiateOfferToPeer = useCallback(
@@ -594,7 +763,10 @@ export function WebRTCProvider({
 
       try {
         offerSentAtRef.current.set(peerId, Date.now())
-        const offer = await pc.createOffer({ offerToReceiveAudio: true })
+        const peerBlocked = blockedPeersRef.current.has(peerId)
+        const offer = await pc.createOffer({
+          offerToReceiveAudio: !peerBlocked,
+        })
         await pc.setLocalDescription(offer)
         if (offer.sdp) {
           await sendSignal(peerId, 'offer', {
@@ -614,6 +786,10 @@ export function WebRTCProvider({
     [cleanupPeer, getOrCreatePeer, sendSignal],
   )
 
+  useEffect(() => {
+    initiateOfferRef.current = initiateOfferToPeer
+  }, [initiateOfferToPeer])
+
   const refreshPeersAndConnect = useCallback(async () => {
     if (!roomId || !joinedRef.current || localUserId === null) return
 
@@ -625,6 +801,20 @@ export function WebRTCProvider({
 
       const rawPeers = res.data?.peers ?? []
       const activeIds = new Set(rawPeers.map((p) => Number(p.id)))
+
+      // Sync authoritative server voice_blocked flags from /voice/peers
+      const serverBlockedSet = new Set<number>()
+      let serverSelfBlocked = false
+      for (const peer of rawPeers) {
+        const pid = Number(peer.id)
+        if (peer.voice_blocked) {
+          serverBlockedSet.add(pid)
+          if (pid === localUserId) {
+            serverSelfBlocked = true
+          }
+        }
+      }
+      applyVoiceModerationState(serverBlockedSet, serverSelfBlocked)
 
       pcsRef.current.forEach((_pc, peerId) => {
         if (!activeIds.has(peerId)) {
@@ -648,6 +838,7 @@ export function WebRTCProvider({
             isHost: Boolean(peer.is_host),
             isSelf: pid === localUserId,
             connected: peerConnected,
+            voiceBlocked: Boolean(peer.voice_blocked),
           }
         }),
       )
@@ -680,7 +871,14 @@ export function WebRTCProvider({
           : 'Could not reach voice signaling server.',
       )
     }
-  }, [cleanupPeer, initiateOfferToPeer, localUserId, roomId, syncConnectionSummary])
+  }, [
+    applyVoiceModerationState,
+    cleanupPeer,
+    initiateOfferToPeer,
+    localUserId,
+    roomId,
+    syncConnectionSummary,
+  ])
 
   const pollSignals = useCallback(async () => {
     if (!roomId || !joinedRef.current || localUserId === null) return
@@ -824,17 +1022,25 @@ export function WebRTCProvider({
 
     try {
       const currentMode = noiseModeRef.current
-      const rawStream = await captureMicStream(
-        selectedInputIdRef.current,
-        currentMode,
-      )
-      rawMicStreamRef.current = rawStream
-      // Publish raw stream immediately so voice connects with zero wait while AI model lazy-loads
-      activeOutgoingStreamRef.current = rawStream
+
+      if (isVoiceBlockedRef.current) {
+        // Blocked member joins in receive-only mode: hears others, transmits zero mic audio
+        stopLocalMicrophone()
+        mutedRef.current = true
+        setIsMuted(true)
+      } else {
+        const rawStream = await captureMicStream(
+          selectedInputIdRef.current,
+          currentMode,
+        )
+        rawMicStreamRef.current = rawStream
+        activeOutgoingStreamRef.current = rawStream
+        mutedRef.current = false
+        setIsMuted(false)
+      }
 
       joinedRef.current = true
       setJoined(true)
-      setIsMuted(false)
       setIsDeafened(false)
       setIsConnected(false)
       setConnectedPeerCount(0)
@@ -842,8 +1048,9 @@ export function WebRTCProvider({
 
       void refreshAudioDevices()
 
-      // Lazy-load & attach DeepFilterNet3 (with DTLN/browser fallback) in background
-      void initDenoiserForStream(rawStream, currentMode)
+      if (!isVoiceBlockedRef.current && rawMicStreamRef.current) {
+        void initDenoiserForStream(rawMicStreamRef.current, currentMode)
+      }
 
       await refreshPeersAndConnect()
       await pollSignals()
@@ -891,6 +1098,7 @@ export function WebRTCProvider({
     refreshAudioDevices,
     refreshPeersAndConnect,
     roomId,
+    stopLocalMicrophone,
   ])
 
   const leaveVoice = useCallback(() => {
@@ -904,22 +1112,62 @@ export function WebRTCProvider({
   }, [cleanupAll, joinVoice])
 
   const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev
-      activeOutgoingStreamRef.current?.getAudioTracks().forEach((track) => {
-        track.enabled = !next
-      })
-      rawMicStreamRef.current?.getAudioTracks().forEach((track) => {
-        track.enabled = !next
-      })
-      denoiserSessionRef.current?.outputStream
-        .getAudioTracks()
-        .forEach((track) => {
-          track.enabled = !next
-        })
-      return next
+    // Blocked members cannot unmute
+    if (isVoiceBlockedRef.current) {
+      mutedRef.current = true
+      setIsMuted(true)
+      return
+    }
+
+    const nextMuted = !mutedRef.current
+    mutedRef.current = nextMuted
+    setIsMuted(nextMuted)
+    if (!nextMuted) {
+      setVoiceUnblockedNotice(null)
+    }
+
+    // If user was previously blocked (so mic was stopped) and now manually unmutes after being unblocked:
+    if (!nextMuted && joinedRef.current && !rawMicStreamRef.current && isSupported) {
+      void (async () => {
+        try {
+          const rawStream = await captureMicStream(
+            selectedInputIdRef.current,
+            noiseModeRef.current,
+          )
+          if (isVoiceBlockedRef.current || !joinedRef.current) {
+            rawStream.getTracks().forEach((t) => t.stop())
+            return
+          }
+          rawMicStreamRef.current = rawStream
+          activeOutgoingStreamRef.current = rawStream
+          void initDenoiserForStream(rawStream, noiseModeRef.current)
+
+          // Renegotiate peers from recvonly back to sendrecv
+          const peerIds = Array.from(pcsRef.current.keys())
+          for (const pid of peerIds) {
+            void initiateOfferToPeer(pid, true)
+          }
+        } catch {
+          mutedRef.current = true
+          setIsMuted(true)
+          setError('Could not access microphone to unmute.')
+        }
+      })()
+      return
+    }
+
+    activeOutgoingStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !nextMuted
     })
-  }, [])
+    rawMicStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !nextMuted
+    })
+    denoiserSessionRef.current?.outputStream
+      .getAudioTracks()
+      .forEach((track) => {
+        track.enabled = !nextMuted
+      })
+  }, [captureMicStream, initDenoiserForStream, initiateOfferToPeer, isSupported])
 
   const toggleDeafen = useCallback(() => {
     setIsDeafened((prev) => {
@@ -939,12 +1187,13 @@ export function WebRTCProvider({
       inputVolumeRef.current = gainValue
       setInputVolumeState(clamped)
 
+      if (isVoiceBlockedRef.current) return
+
       const session = denoiserSessionRef.current
       if (!session) return
 
       session.setInputGain(gainValue)
 
-      // In passthrough modes (browser/off), rebuild session if user moves away from 100% so GainNode output connects
       if (
         (session.activeEngine === 'browser' || session.activeEngine === 'off') &&
         Math.abs(gainValue - 1) > 0.01 &&
@@ -974,7 +1223,9 @@ export function WebRTCProvider({
       setNoiseSuppressionModeState(mode)
       setAudioDiagnostics((prev) => ({ ...prev, mode }))
 
-      if (!joinedRef.current || !rawMicStreamRef.current) return
+      if (!joinedRef.current || !rawMicStreamRef.current || isVoiceBlockedRef.current) {
+        return
+      }
 
       await initDenoiserForStream(rawMicStreamRef.current, mode)
     },
@@ -986,13 +1237,25 @@ export function WebRTCProvider({
       selectedInputIdRef.current = deviceId
       setSelectedInputId(deviceId)
 
-      if (!joinedRef.current || !isSupported) return
+      // Persist chosen device, but NEVER activate or transmit mic audio while voice-blocked
+      // or before manually unmuting after an unblock.
+      if (
+        !joinedRef.current ||
+        !isSupported ||
+        isVoiceBlockedRef.current ||
+        (!rawMicStreamRef.current && mutedRef.current)
+      ) {
+        return
+      }
 
       try {
         const newRawStream = await captureMicStream(
           deviceId,
           noiseModeRef.current,
         )
+        newRawStream.getAudioTracks().forEach((track) => {
+          track.enabled = !mutedRef.current
+        })
         const oldRaw = rawMicStreamRef.current
         rawMicStreamRef.current = newRawStream
         activeOutgoingStreamRef.current = newRawStream
@@ -1087,6 +1350,8 @@ export function WebRTCProvider({
     connectedPeerCount,
     isMuted,
     isDeafened,
+    isVoiceBlocked,
+    voiceUnblockedNotice,
     connectionStatus,
     joined,
     micLevel,
@@ -1104,6 +1369,7 @@ export function WebRTCProvider({
     isSupported,
     toggleMute,
     toggleDeafen,
+    dismissVoiceUnblockedNotice: () => setVoiceUnblockedNotice(null),
     setInputVolume,
     setOutputVolume,
     setNoiseSuppressionMode,

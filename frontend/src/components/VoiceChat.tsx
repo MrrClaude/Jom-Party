@@ -61,6 +61,8 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
     participants,
     connectedPeerCount,
     isMuted,
+    isVoiceBlocked,
+    voiceUnblockedNotice,
     connectionStatus,
     joined,
     micLevel,
@@ -68,6 +70,7 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
     error,
     audioBlocked,
     isSupported,
+    dismissVoiceUnblockedNotice,
     joinVoice,
     unlockAudio,
   } = useWebRTC()
@@ -136,18 +139,39 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
         <div className="pl-3 space-y-2">
           <div className="px-2 space-y-1">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
-              <span>{isMuted ? 'Mic muted' : 'Mic input'}</span>
-              <span className="inline-flex items-center gap-1 text-[10px] text-purple-300">
-                <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-                {audioDiagnostics.status === 'loading'
-                  ? 'Loading AI...'
-                  : formatEngineLabel(audioDiagnostics.activeEngine)}
+              <span>
+                {isVoiceBlocked
+                  ? 'Microphone blocked'
+                  : isMuted
+                    ? 'Mic muted'
+                    : 'Mic input'}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] ${
+                  isVoiceBlocked ? 'text-red-400' : 'text-purple-300'
+                }`}
+              >
+                {isVoiceBlocked ? (
+                  <>
+                    <MicOff className="h-2.5 w-2.5" aria-hidden="true" />
+                    Listen only
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                    {audioDiagnostics.status === 'loading'
+                      ? 'Loading AI...'
+                      : formatEngineLabel(audioDiagnostics.activeEngine)}
+                  </>
+                )}
               </span>
             </div>
             <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
               <div
-                className="h-full bg-emerald-400 transition-all duration-100"
-                style={{ width: `${isMuted ? 0 : micLevel}%` }}
+                className={`h-full transition-all duration-100 ${
+                  isVoiceBlocked ? 'bg-red-500/40' : 'bg-emerald-400'
+                }`}
+                style={{ width: `${isMuted || isVoiceBlocked ? 0 : micLevel}%` }}
               />
             </div>
           </div>
@@ -168,7 +192,11 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                       />
                       <span
                         className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[#14151a] ${
-                          participant.connected ? 'bg-emerald-400' : 'bg-slate-500'
+                          participant.voiceBlocked
+                            ? 'bg-red-500'
+                            : participant.connected
+                              ? 'bg-emerald-400'
+                              : 'bg-slate-500'
                         }`}
                       />
                     </div>
@@ -178,26 +206,60 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                     </span>
                   </div>
                   <span
-                    className={`text-[10px] shrink-0 ${
-                      participant.isSelf && isMuted
+                    className={`inline-flex items-center gap-1 text-[10px] shrink-0 ${
+                      participant.voiceBlocked
                         ? 'text-red-400'
-                        : participant.connected
-                          ? 'text-emerald-400'
-                          : 'text-slate-500'
+                        : participant.isSelf && isMuted
+                          ? 'text-red-400'
+                          : participant.connected
+                            ? 'text-emerald-400'
+                            : 'text-slate-500'
                     }`}
                   >
-                    {participant.isSelf
-                      ? isMuted
-                        ? 'Muted'
-                        : 'Live'
-                      : participant.connected
-                        ? 'Connected'
-                        : 'Waiting'}
+                    {participant.voiceBlocked ? (
+                      <>
+                        <MicOff className="h-3 w-3" aria-hidden="true" />
+                        Blocked
+                      </>
+                    ) : participant.isSelf ? (
+                      isMuted ? (
+                        'Muted'
+                      ) : (
+                        'Live'
+                      )
+                    ) : participant.connected ? (
+                      'Connected'
+                    ) : (
+                      'Waiting'
+                    )}
                   </span>
                 </li>
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {isVoiceBlocked && (
+        <div className="px-1">
+          <Alert type="error" title="Microphone blocked">
+            The room owner has disabled your microphone.
+          </Alert>
+        </div>
+      )}
+
+      {!isVoiceBlocked && voiceUnblockedNotice && (
+        <div className="mx-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-2 space-y-1">
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-[11px] text-emerald-100">{voiceUnblockedNotice}</p>
+            <button
+              type="button"
+              onClick={dismissVoiceUnblockedNotice}
+              className="text-[10px] text-emerald-300 hover:text-white shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -242,6 +304,7 @@ export function VoiceUserDock({
     connectedPeerCount,
     isMuted,
     isDeafened,
+    isVoiceBlocked,
     connectionStatus,
     joined,
     inputVolume,
@@ -291,13 +354,15 @@ export function VoiceUserDock({
     }
   }, [openMenu, refreshAudioDevices])
 
-  const statusText = !joined
-    ? 'Online'
-    : isMuted
-      ? 'Muted'
-      : connectedPeerCount > 0
-        ? `Voice · ${connectedPeerCount} connected`
-        : 'Waiting for peers'
+  const statusText = isVoiceBlocked
+    ? 'Mic blocked by owner'
+    : !joined
+      ? 'Online'
+      : isMuted
+        ? 'Muted'
+        : connectedPeerCount > 0
+          ? `Voice · ${connectedPeerCount} connected`
+          : 'Waiting for peers'
 
   return (
     <div
@@ -601,16 +666,31 @@ export function VoiceUserDock({
               <div className="inline-flex items-center rounded-md bg-[#181920]">
                 <button
                   type="button"
+                  disabled={isVoiceBlocked}
                   onClick={toggleMute}
-                  title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
-                  aria-label={isMuted ? 'Unmute' : 'Mute'}
+                  title={
+                    isVoiceBlocked
+                      ? 'The room owner has disabled your microphone.'
+                      : isMuted
+                        ? 'Unmute microphone'
+                        : 'Mute microphone'
+                  }
+                  aria-label={
+                    isVoiceBlocked
+                      ? 'Microphone disabled by room owner'
+                      : isMuted
+                        ? 'Unmute'
+                        : 'Mute'
+                  }
                   className={`flex h-8 w-7 items-center justify-center rounded-l-md transition-colors ${
-                    isMuted
-                      ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
-                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                    isVoiceBlocked
+                      ? 'bg-red-500/25 text-red-400 cursor-not-allowed opacity-80'
+                      : isMuted
+                        ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
+                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                   }`}
                 >
-                  {isMuted ? (
+                  {isVoiceBlocked || isMuted ? (
                     <MicOff className="h-4 w-4" aria-hidden="true" />
                   ) : (
                     <Mic className="h-4 w-4" aria-hidden="true" />

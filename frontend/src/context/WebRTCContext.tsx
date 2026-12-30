@@ -11,6 +11,7 @@ export type VoiceParticipant = {
   isHost: boolean
   isSelf: boolean
   connected: boolean
+  voiceBlocked: boolean
 }
 
 export type AudioDeviceOption = {
@@ -46,6 +47,8 @@ export type WebRTCContextValue = {
   connectedPeerCount: number
   isMuted: boolean
   isDeafened: boolean
+  isVoiceBlocked: boolean
+  voiceUnblockedNotice: string | null
   connectionStatus: VoiceConnectionStatus
   joined: boolean
   micLevel: number
@@ -63,6 +66,7 @@ export type WebRTCContextValue = {
   isSupported: boolean
   toggleMute: () => void
   toggleDeafen: () => void
+  dismissVoiceUnblockedNotice: () => void
   setInputVolume: (volumePercent: number) => void
   setOutputVolume: (volumePercent: number) => void
   setNoiseSuppressionMode: (mode: NoiseSuppressionMode) => Promise<void>
@@ -81,6 +85,8 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   connectedPeerCount: 0,
   isMuted: false,
   isDeafened: false,
+  isVoiceBlocked: false,
+  voiceUnblockedNotice: null,
   connectionStatus: 'disconnected',
   joined: false,
   micLevel: 0,
@@ -98,6 +104,7 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   isSupported: false,
   toggleMute: () => {},
   toggleDeafen: () => {},
+  dismissVoiceUnblockedNotice: () => {},
   setInputVolume: () => {},
   setOutputVolume: () => {},
   setNoiseSuppressionMode: async () => {},
