@@ -48,6 +48,7 @@ export type WebRTCContextValue = {
   isMuted: boolean
   isDeafened: boolean
   isVoiceBlocked: boolean
+  micPermissionDenied: boolean
   voiceUnblockedNotice: string | null
   connectionStatus: VoiceConnectionStatus
   joined: boolean
@@ -74,6 +75,7 @@ export type WebRTCContextValue = {
   selectOutputDevice: (deviceId: string) => Promise<void>
   refreshAudioDevices: () => Promise<void>
   joinVoice: () => Promise<void>
+  retryMicrophone: () => Promise<void>
   leaveVoice: () => void
   reconnect: () => Promise<void>
   unlockAudio: () => Promise<void>
@@ -86,6 +88,7 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   isMuted: false,
   isDeafened: false,
   isVoiceBlocked: false,
+  micPermissionDenied: false,
   voiceUnblockedNotice: null,
   connectionStatus: 'disconnected',
   joined: false,
@@ -112,6 +115,7 @@ export const WebRTCContext = createContext<WebRTCContextValue>({
   selectOutputDevice: async () => {},
   refreshAudioDevices: async () => {},
   joinVoice: async () => {},
+  retryMicrophone: async () => {},
   leaveVoice: () => {},
   reconnect: async () => {},
   unlockAudio: async () => {},

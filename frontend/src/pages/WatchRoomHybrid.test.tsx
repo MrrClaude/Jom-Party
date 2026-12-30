@@ -29,6 +29,7 @@ const guestUser = {
 describe('WatchRoom lightweight hybrid architecture', () => {
   beforeEach(() => {
     resetCsrfCookie()
+    window.localStorage.clear()
     vi.restoreAllMocks()
   })
 
@@ -100,7 +101,9 @@ describe('WatchRoom lightweight hybrid architecture', () => {
     expect(screen.queryByRole('button', { name: /launch remote browser/i })).not.toBeInTheDocument()
     expect(screen.getByText(/host tab share mode/i)).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: /voice chat/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /join voice/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /join voice/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^mute$/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^deafen$/i })).toBeInTheDocument()
 
     // Discord-style Input & Output volume + AI Noise Suppression popovers
     fireEvent.click(screen.getByRole('button', { name: /input volume settings/i }))

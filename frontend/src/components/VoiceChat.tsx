@@ -6,8 +6,6 @@ import {
   Headphones,
   Mic,
   MicOff,
-  PhoneCall,
-  PhoneOff,
   RefreshCw,
   Sparkles,
   Volume2,
@@ -62,6 +60,7 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
     connectedPeerCount,
     isMuted,
     isVoiceBlocked,
+    micPermissionDenied,
     voiceUnblockedNotice,
     connectionStatus,
     joined,
@@ -71,7 +70,8 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
     audioBlocked,
     isSupported,
     dismissVoiceUnblockedNotice,
-    joinVoice,
+    retryMicrophone,
+    reconnect,
     unlockAudio,
   } = useWebRTC()
 
@@ -83,39 +83,46 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
         </h2>
         <span
           className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-            joined && connectedPeerCount > 0
-              ? 'bg-emerald-500/15 text-emerald-300'
-              : joined
-                ? 'bg-amber-500/15 text-amber-300'
-                : 'bg-slate-800 text-slate-400'
+            isClosed
+              ? 'bg-slate-800 text-slate-500'
+              : joined && connectedPeerCount > 0
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : joined || connectionStatus === 'connecting'
+                  ? 'bg-amber-500/15 text-amber-300'
+                  : 'bg-slate-800 text-slate-400'
           }`}
         >
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              joined && connectedPeerCount > 0
-                ? 'bg-emerald-400 animate-pulse'
-                : joined || connectionStatus === 'connecting'
-                  ? 'bg-amber-400 animate-pulse'
-                  : 'bg-slate-500'
+              isClosed
+                ? 'bg-slate-600'
+                : joined && connectedPeerCount > 0
+                  ? 'bg-emerald-400 animate-pulse'
+                  : joined || connectionStatus === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-slate-500'
             }`}
           />
-          {joined
-            ? connectedPeerCount > 0
-              ? `Live (${connectedPeerCount})`
-              : 'Waiting'
-            : 'Off'}
+          {isClosed
+            ? 'Closed'
+            : joined
+              ? connectedPeerCount > 0
+                ? `Live (${connectedPeerCount})`
+                : 'Ready'
+              : connectionStatus === 'connecting'
+                ? 'Connecting'
+                : isSupported
+                  ? 'Auto'
+                  : 'Unavailable'}
         </span>
       </div>
 
-      {/* Discord-style Voice Channel row */}
-      <button
-        type="button"
-        disabled={isClosed || !isSupported || joined || connectionStatus === 'connecting'}
-        onClick={() => void joinVoice()}
-        className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+      {/* Automatic Discord-style Voice Channel indicator (no manual Join button required) */}
+      <div
+        className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-sm ${
           joined
-            ? 'bg-[#23252f] text-white cursor-default'
-            : 'text-slate-300 hover:bg-[#1e2028] hover:text-white disabled:opacity-50'
+            ? 'bg-[#23252f] text-white'
+            : 'bg-[#1a1c24] text-slate-300'
         }`}
       >
         <span className="flex items-center gap-2.5 min-w-0">
@@ -127,12 +134,18 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
           />
           <span className="font-medium truncate">Room Voice</span>
         </span>
-        {!joined && (
-          <span className="rounded-full bg-purple-600/20 px-2 py-0.5 text-[11px] font-medium text-purple-300">
-            {connectionStatus === 'connecting' ? 'Joining...' : 'Join'}
-          </span>
-        )}
-      </button>
+        <span className="text-[11px] font-medium text-slate-400 shrink-0">
+          {isClosed
+            ? 'Ended'
+            : joined
+              ? isVoiceBlocked || micPermissionDenied
+                ? 'Listen only'
+                : 'Auto-connected'
+              : isSupported
+                ? 'Connecting...'
+                : 'Unsupported'}
+        </span>
+      </div>
 
       {/* Active voice channel members (indented under channel like Discord) */}
       {joined && (
@@ -142,16 +155,22 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
               <span>
                 {isVoiceBlocked
                   ? 'Microphone blocked'
-                  : isMuted
-                    ? 'Mic muted'
-                    : 'Mic input'}
+                  : micPermissionDenied
+                    ? 'Mic permission needed'
+                    : isMuted
+                      ? 'Mic muted'
+                      : 'Mic input'}
               </span>
               <span
                 className={`inline-flex items-center gap-1 text-[10px] ${
-                  isVoiceBlocked ? 'text-red-400' : 'text-purple-300'
+                  isVoiceBlocked
+                    ? 'text-red-400'
+                    : micPermissionDenied
+                      ? 'text-amber-300'
+                      : 'text-purple-300'
                 }`}
               >
-                {isVoiceBlocked ? (
+                {isVoiceBlocked || micPermissionDenied ? (
                   <>
                     <MicOff className="h-2.5 w-2.5" aria-hidden="true" />
                     Listen only
@@ -171,7 +190,9 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                 className={`h-full transition-all duration-100 ${
                   isVoiceBlocked ? 'bg-red-500/40' : 'bg-emerald-400'
                 }`}
-                style={{ width: `${isMuted || isVoiceBlocked ? 0 : micLevel}%` }}
+                style={{
+                  width: `${isMuted || isVoiceBlocked || micPermissionDenied ? 0 : micLevel}%`,
+                }}
               />
             </div>
           </div>
@@ -263,9 +284,30 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
         </div>
       )}
 
+      {micPermissionDenied && !isVoiceBlocked && (
+        <div className="mx-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2">
+          <p className="text-[11px] text-amber-100">
+            {error ||
+              'Microphone permission was denied. You can still hear others — allow mic access and retry.'}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={isClosed}
+            onClick={() => void retryMicrophone()}
+            className="h-7 px-2.5 text-[11px] gap-1 border-amber-400/50 text-amber-100 hover:bg-amber-500/20"
+          >
+            <Mic className="h-3 w-3" aria-hidden="true" />
+            Retry microphone
+          </Button>
+        </div>
+      )}
+
       {audioBlocked && (
         <div className="mx-1 flex items-center justify-between gap-2 rounded-lg border border-purple-500/40 bg-purple-500/10 p-2">
-          <p className="text-[11px] text-purple-100">Tap to hear voice.</p>
+          <p className="text-[11px] text-purple-100">
+            Browser paused incoming voice audio.
+          </p>
           <Button
             size="sm"
             onClick={() => void unlockAudio()}
@@ -283,9 +325,20 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
         </p>
       )}
 
-      {error && (
-        <div className="px-1">
+      {error && !micPermissionDenied && (
+        <div className="px-1 space-y-1.5">
           <Alert type="error">{error}</Alert>
+          {!isClosed && isSupported && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void reconnect()}
+              className="h-7 px-2.5 text-[11px] gap-1"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              Reconnect voice
+            </Button>
+          )}
         </div>
       )}
     </section>
@@ -305,6 +358,7 @@ export function VoiceUserDock({
     isMuted,
     isDeafened,
     isVoiceBlocked,
+    micPermissionDenied,
     connectionStatus,
     joined,
     inputVolume,
@@ -325,8 +379,6 @@ export function VoiceUserDock({
     selectInputDevice,
     selectOutputDevice,
     refreshAudioDevices,
-    joinVoice,
-    leaveVoice,
     reconnect,
   } = useWebRTC()
 
@@ -354,15 +406,23 @@ export function VoiceUserDock({
     }
   }, [openMenu, refreshAudioDevices])
 
-  const statusText = isVoiceBlocked
-    ? 'Mic blocked by owner'
-    : !joined
-      ? 'Online'
-      : isMuted
-        ? 'Muted'
-        : connectedPeerCount > 0
-          ? `Voice · ${connectedPeerCount} connected`
-          : 'Waiting for peers'
+  const statusText = isClosed
+    ? 'Room closed'
+    : isVoiceBlocked
+      ? 'Mic blocked by owner'
+      : micPermissionDenied
+        ? 'Listen only (mic off)'
+        : !isSupported
+          ? 'Voice unavailable'
+          : !joined || connectionStatus === 'connecting'
+            ? 'Connecting voice...'
+            : isDeafened
+              ? 'Deafened'
+              : isMuted
+                ? 'Muted'
+                : connectedPeerCount > 0
+                  ? `Voice · ${connectedPeerCount} connected`
+                  : 'Voice ready'
 
   return (
     <div
@@ -617,166 +677,118 @@ export function VoiceUserDock({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {!joined ? (
-            <>
-              <button
-                type="button"
-                onClick={() =>
-                  setOpenMenu((prev) => (prev === 'input' ? null : 'input'))
-                }
-                title="Input volume & microphone"
-                aria-label="Input volume settings"
-                className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
-                  openMenu === 'input'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                <Mic className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setOpenMenu((prev) => (prev === 'output' ? null : 'output'))
-                }
-                title="Output volume & speakers"
-                aria-label="Output volume settings"
-                className={`flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
-                  openMenu === 'output'
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
-              >
-                <Headphones className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <Button
-                size="sm"
-                disabled={isClosed || !isSupported || connectionStatus === 'connecting'}
-                isLoading={connectionStatus === 'connecting'}
-                onClick={() => void joinVoice()}
-                className="h-8 px-2.5 text-xs gap-1"
-              >
-                <PhoneCall className="h-3.5 w-3.5" aria-hidden="true" />
-                Join voice
-              </Button>
-            </>
-          ) : (
-            <>
-              {/* Split Discord Mic + Input Volume Chevron */}
-              <div className="inline-flex items-center rounded-md bg-[#181920]">
-                <button
-                  type="button"
-                  disabled={isVoiceBlocked}
-                  onClick={toggleMute}
-                  title={
-                    isVoiceBlocked
-                      ? 'The room owner has disabled your microphone.'
-                      : isMuted
-                        ? 'Unmute microphone'
-                        : 'Mute microphone'
-                  }
-                  aria-label={
-                    isVoiceBlocked
-                      ? 'Microphone disabled by room owner'
-                      : isMuted
-                        ? 'Unmute'
-                        : 'Mute'
-                  }
-                  className={`flex h-8 w-7 items-center justify-center rounded-l-md transition-colors ${
-                    isVoiceBlocked
-                      ? 'bg-red-500/25 text-red-400 cursor-not-allowed opacity-80'
-                      : isMuted
-                        ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
-                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {isVoiceBlocked || isMuted ? (
-                    <MicOff className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <Mic className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setOpenMenu((prev) => (prev === 'input' ? null : 'input'))
-                  }
-                  title="Input volume & microphone"
-                  aria-label="Input volume settings"
-                  className={`flex h-8 w-5 items-center justify-center rounded-r-md transition-colors ${
-                    openMenu === 'input'
-                      ? 'bg-slate-700 text-white'
-                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {openMenu === 'input' ? (
-                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-
-              {/* Split Discord Headphone + Output Volume Chevron */}
-              <div className="inline-flex items-center rounded-md bg-[#181920]">
-                <button
-                  type="button"
-                  onClick={toggleDeafen}
-                  title={isDeafened ? 'Undeafen voice chat' : 'Deafen voice chat'}
-                  aria-label={isDeafened ? 'Undeafen' : 'Deafen'}
-                  className={`flex h-8 w-7 items-center justify-center rounded-l-md transition-colors ${
-                    isDeafened
+          {/* Split Discord Mic Mute/Unmute + Input Volume/Device/NS Chevron */}
+          <div className="inline-flex items-center rounded-md bg-[#181920]">
+            <button
+              type="button"
+              disabled={isClosed || !isSupported || isVoiceBlocked}
+              onClick={toggleMute}
+              title={
+                isVoiceBlocked
+                  ? 'The room owner has disabled your microphone.'
+                  : micPermissionDenied
+                    ? 'Retry microphone access'
+                    : isMuted
+                      ? 'Unmute microphone'
+                      : 'Mute microphone'
+              }
+              aria-label={
+                isVoiceBlocked
+                  ? 'Microphone disabled by room owner'
+                  : micPermissionDenied
+                    ? 'Retry microphone'
+                    : isMuted
+                      ? 'Unmute'
+                      : 'Mute'
+              }
+              className={`flex h-8 w-7 items-center justify-center rounded-l-md transition-colors disabled:opacity-50 ${
+                isVoiceBlocked
+                  ? 'bg-red-500/25 text-red-400 cursor-not-allowed opacity-80'
+                  : micPermissionDenied
+                    ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                    : isMuted
                       ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
                       : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {isDeafened ? (
-                    <HeadphoneOff className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <Headphones className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setOpenMenu((prev) => (prev === 'output' ? null : 'output'))
-                  }
-                  title="Output volume & speakers"
-                  aria-label="Output volume settings"
-                  className={`flex h-8 w-5 items-center justify-center rounded-r-md transition-colors ${
-                    openMenu === 'output'
-                      ? 'bg-slate-700 text-white'
-                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {openMenu === 'output' ? (
-                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+              }`}
+            >
+              {isVoiceBlocked || micPermissionDenied || isMuted ? (
+                <MicOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Mic className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setOpenMenu((prev) => (prev === 'input' ? null : 'input'))
+              }
+              title="Input volume & microphone"
+              aria-label="Input volume settings"
+              className={`flex h-8 w-5 items-center justify-center rounded-r-md transition-colors ${
+                openMenu === 'input'
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              {openMenu === 'input' ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
 
-              <button
-                type="button"
-                onClick={() => void reconnect()}
-                title="Reconnect voice"
-                aria-label="Reconnect voice"
-                className="flex h-8 w-7 items-center justify-center rounded-md text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={leaveVoice}
-                title="Leave voice"
-                aria-label="Leave voice"
-                className="flex h-8 w-7 items-center justify-center rounded-md bg-red-500/15 text-red-400 hover:bg-red-500/30 transition-colors"
-              >
-                <PhoneOff className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </>
-          )}
+          {/* Split Discord Speaker/Deafen + Output Volume/Device Chevron */}
+          <div className="inline-flex items-center rounded-md bg-[#181920]">
+            <button
+              type="button"
+              disabled={isClosed || !isSupported}
+              onClick={toggleDeafen}
+              title={isDeafened ? 'Turn speaker on (undeafen)' : 'Turn speaker off (deafen)'}
+              aria-label={isDeafened ? 'Undeafen' : 'Deafen'}
+              className={`flex h-8 w-7 items-center justify-center rounded-l-md transition-colors disabled:opacity-50 ${
+                isDeafened
+                  ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              {isDeafened ? (
+                <HeadphoneOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Headphones className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setOpenMenu((prev) => (prev === 'output' ? null : 'output'))
+              }
+              title="Output volume & speakers"
+              aria-label="Output volume settings"
+              className={`flex h-8 w-5 items-center justify-center rounded-r-md transition-colors ${
+                openMenu === 'output'
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              {openMenu === 'output' ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={isClosed || !isSupported}
+            onClick={() => void reconnect()}
+            title="Reconnect voice"
+            aria-label="Reconnect voice"
+            className="flex h-8 w-7 items-center justify-center rounded-md text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
         </div>
       </div>
     </div>

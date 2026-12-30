@@ -1820,10 +1820,12 @@ export function WatchRoom() {
 
   return (
     <WebRTCProvider
+      key={room.public_id}
       roomId={room.public_id}
       isClosed={isClosed}
       reverbConnected={connectionState === 'connected'}
       signalTrigger={voiceSignalTrigger}
+      memberIds={memberIds}
       initialVoiceBlocked={Boolean(room.my_voice_blocked)}
       blockedUserIds={blockedVoiceUserIds}
     >

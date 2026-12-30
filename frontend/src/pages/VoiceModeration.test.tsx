@@ -146,6 +146,7 @@ class MockRTCPeerConnection {
 describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
   beforeEach(() => {
     resetCsrfCookie()
+    window.localStorage.clear()
     vi.restoreAllMocks()
   })
 
@@ -388,17 +389,16 @@ describe('Room Owner Voice Moderation UI & WebRTC enforcement', () => {
       )
     })
 
-    // Join voice while blocked: joins in listen-only mode without opening microphone
-    fireEvent.click(screen.getByRole('button', { name: /join voice/i }))
-
+    // Blocked member automatically joins voice in listen-only mode without clicking Join Voice or opening microphone
     await waitFor(() => {
       expect(
         screen.getByRole('button', { name: /microphone disabled by room owner/i }),
       ).toBeDisabled()
     })
+    expect(screen.queryByRole('button', { name: /join voice/i })).not.toBeInTheDocument()
     expect(getUserMediaMock).not.toHaveBeenCalled()
     expect(screen.getByText('The room owner has disabled your microphone.')).toBeInTheDocument()
-    expect(screen.getByText('Listen only')).toBeInTheDocument()
+    expect(await screen.findAllByText('Listen only')).not.toHaveLength(0)
 
     // Switching microphone device while blocked must NOT open or transmit microphone
     fireEvent.click(screen.getByRole('button', { name: /input volume settings/i }))
