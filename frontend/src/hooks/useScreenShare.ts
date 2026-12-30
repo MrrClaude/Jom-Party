@@ -1,5 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, request } from '../api/client'
+import {
+  applyPreferredVideoCodecs,
+  applyScreenShareSenderParameters,
+  classifyConnectionQuality,
+  createInitialAdaptivePeerState,
+  DEFAULT_QUALITY_METRICS,
+  evaluateAdaptiveQuality,
+  inferQualityTierFromDimensions,
+  QUALITY_PROFILES,
+  tuneScreenShareSdp,
+  type AdaptivePeerState,
+  type PeerStatsSample,
+  type ScreenShareQualityMetrics,
+  type ScreenShareQualityTier,
+} from '../lib/webrtc/screenShareQuality'
 
 export type ScreenShareStatus =
   | 'idle'
@@ -41,6 +56,20 @@ interface SignalMessage {
   }
 }
 
+interface PrevOutboundStats {
+  bytesSent: number
+  timestamp: number
+  packetsSent: number
+  packetsLost: number
+}
+
+interface PrevInboundStats {
+  bytesReceived: number
+  timestamp: number
+  packetsReceived: number
+  packetsLost: number
+}
+
 interface UseScreenShareOptions {
   roomId?: string
   currentUserId?: number
@@ -65,10 +94,8 @@ const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ]
 
-// Adaptive 720p-1080p @ 30 FPS video ceiling + high-clarity stereo Opus audio
-const VIDEO_MAX_BITRATE_BPS = 3_500_000
-const VIDEO_MAX_FRAMERATE = 30
-const AUDIO_MAX_BITRATE_BPS = 128_000
+const HOST_STATS_INTERVAL_MS = 2_500
+const VIEWER_STATS_INTERVAL_MS = 2_000
 
 function normalizeSdp(sdp: string): string {
   const crlf = sdp
@@ -93,60 +120,22 @@ function buildIceServers(turn: TurnConfig | null): RTCIceServer[] {
   ]
 }
 
-/**
- * Hint Opus SDP parameters for clean stereo movie/music tab audio.
- */
-function preferHighQualityOpusSdp(sdp: string): string {
-  const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i)
-  if (!opusMatch) return sdp
-
-  const payloadType = opusMatch[1]
-  const fmtpRegex = new RegExp(`(a=fmtp:${payloadType}\\s+[^\\r\\n]+)`, 'i')
-  if (fmtpRegex.test(sdp)) {
-    return sdp.replace(fmtpRegex, (line) => {
-      let next = line
-      if (!next.includes('stereo=')) next += ';stereo=1'
-      if (!next.includes('sprop-stereo=')) next += ';sprop-stereo=1'
-      if (!next.includes('maxaveragebitrate=')) {
-        next += `;maxaveragebitrate=${AUDIO_MAX_BITRATE_BPS}`
-      }
-      if (!next.includes('useinbandfec=')) next += ';useinbandfec=1'
-      return next
-    })
-  }
-
-  return sdp.replace(
-    new RegExp(`(a=rtpmap:${payloadType}\\s+opus\\/48000\\/2)`, 'i'),
-    `$1\r\na=fmtp:${payloadType} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=${AUDIO_MAX_BITRATE_BPS}`,
-  )
+function getTrackHeight(stream: MediaStream | null): number | null {
+  const track = stream?.getVideoTracks()[0]
+  if (!track || typeof track.getSettings !== 'function') return null
+  const settings = track.getSettings()
+  return typeof settings.height === 'number' && settings.height > 0
+    ? settings.height
+    : null
 }
 
-async function tuneSenderParameters(pc: RTCPeerConnection): Promise<void> {
-  if (typeof pc.getSenders !== 'function') return
-
-  for (const sender of pc.getSenders()) {
-    const kind = sender.track?.kind
-    if (!kind || typeof sender.getParameters !== 'function') continue
-
-    try {
-      const params = sender.getParameters()
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}]
-      }
-
-      if (kind === 'video') {
-        params.degradationPreference = 'maintain-framerate'
-        params.encodings[0].maxBitrate = VIDEO_MAX_BITRATE_BPS
-        params.encodings[0].maxFramerate = VIDEO_MAX_FRAMERATE
-      } else if (kind === 'audio') {
-        params.encodings[0].maxBitrate = AUDIO_MAX_BITRATE_BPS
-      }
-
-      await sender.setParameters(params)
-    } catch {
-      // Some browsers restrict specific RTCRtpParameters fields; safe to ignore
-    }
-  }
+function getTrackWidth(stream: MediaStream | null): number | null {
+  const track = stream?.getVideoTracks()[0]
+  if (!track || typeof track.getSettings !== 'function') return null
+  const settings = track.getSettings()
+  return typeof settings.width === 'number' && settings.width > 0
+    ? settings.width
+    : null
 }
 
 export function useScreenShare({
@@ -173,17 +162,28 @@ export function useScreenShare({
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null)
   const [status, setStatus] = useState<ScreenShareStatus>('idle')
   const [connectedViewerCount, setConnectedViewerCount] = useState(0)
+  const [qualityMetrics, setQualityMetrics] = useState<ScreenShareQualityMetrics>(
+    DEFAULT_QUALITY_METRICS,
+  )
   const [error, setError] = useState<string | null>(null)
+  const [viewerReconnectNonce, setViewerReconnectNonce] = useState(0)
 
   const localStreamRef = useRef<MediaStream | null>(null)
   const hostPeersRef = useRef<Map<number, RTCPeerConnection>>(new Map())
   const hostPendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
+  const hostAdaptiveRef = useRef<Map<number, AdaptivePeerState>>(new Map())
+  const hostPrevStatsRef = useRef<Map<number, PrevOutboundStats>>(new Map())
   const viewerPcRef = useRef<RTCPeerConnection | null>(null)
   const viewerPendingIceRef = useRef<RTCIceCandidateInit[]>([])
+  const viewerPrevStatsRef = useRef<PrevInboundStats | null>(null)
   const turnRef = useRef<TurnConfig | null>(null)
   const stoppingRef = useRef(false)
   const createOfferRef = useRef<
-    ((viewerId: number, stream: MediaStream, forceRecreate?: boolean) => Promise<void>) | null
+    (
+      viewerId: number,
+      stream: MediaStream,
+      forceRecreate?: boolean,
+    ) => Promise<void>
   >(null)
   const pollHostRef = useRef<(() => Promise<void>) | null>(null)
   const pollViewerRef = useRef<(() => Promise<void>) | null>(null)
@@ -206,6 +206,8 @@ export function useScreenShare({
     })
     hostPeersRef.current.clear()
     hostPendingIceRef.current.clear()
+    hostAdaptiveRef.current.clear()
+    hostPrevStatsRef.current.clear()
     setConnectedViewerCount(0)
   }, [])
 
@@ -217,6 +219,7 @@ export function useScreenShare({
       viewerPcRef.current = null
     }
     viewerPendingIceRef.current = []
+    viewerPrevStatsRef.current = null
     setRemoteStream(null)
   }, [])
 
@@ -261,6 +264,7 @@ export function useScreenShare({
         } catch {}
         hostPeersRef.current.delete(viewerId)
         hostPendingIceRef.current.delete(viewerId)
+        hostPrevStatsRef.current.delete(viewerId)
       }
 
       const pc = new RTCPeerConnection({
@@ -268,11 +272,33 @@ export function useScreenShare({
       })
       hostPeersRef.current.set(viewerId, pc)
 
+      const sourceHeight = getTrackHeight(stream)
+      const sourceWidth = getTrackWidth(stream)
+      const defaultTier: ScreenShareQualityTier =
+        sourceHeight || sourceWidth
+          ? inferQualityTierFromDimensions(sourceWidth, sourceHeight)
+          : '1080p'
+
+      if (!hostAdaptiveRef.current.has(viewerId)) {
+        hostAdaptiveRef.current.set(
+          viewerId,
+          createInitialAdaptivePeerState(defaultTier),
+        )
+      }
+      const peerTier = hostAdaptiveRef.current.get(viewerId)?.tier ?? defaultTier
+
       for (const track of stream.getTracks()) {
         pc.addTrack(track, stream)
       }
 
-      await tuneSenderParameters(pc)
+      applyPreferredVideoCodecs(pc)
+      const viewerCount = Math.max(1, hostPeersRef.current.size)
+      await applyScreenShareSenderParameters(
+        pc,
+        peerTier,
+        sourceHeight,
+        viewerCount,
+      )
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
@@ -289,21 +315,48 @@ export function useScreenShare({
 
       pc.onconnectionstatechange = () => {
         syncConnectedCount()
-        if (pc.connectionState === 'failed') {
-          // Attempt one clean re-offer if the host is still actively sharing
-          if (localStreamRef.current && hostPeersRef.current.get(viewerId) === pc) {
+        if (pc.connectionState === 'connected') {
+          const currentTier =
+            hostAdaptiveRef.current.get(viewerId)?.tier ?? peerTier
+          void applyScreenShareSenderParameters(
+            pc,
+            currentTier,
+            getTrackHeight(localStreamRef.current),
+            Math.max(1, hostPeersRef.current.size),
+          )
+        } else if (pc.connectionState === 'disconnected') {
+          window.setTimeout(() => {
+            if (
+              localStreamRef.current &&
+              hostPeersRef.current.get(viewerId) === pc &&
+              (pc.connectionState === 'disconnected' ||
+                pc.connectionState === 'failed')
+            ) {
+              void createOfferRef.current?.(viewerId, localStreamRef.current, true)
+            }
+          }, 4000)
+        } else if (pc.connectionState === 'failed') {
+          // Attempt clean re-offer if the host is still actively sharing
+          if (
+            localStreamRef.current &&
+            hostPeersRef.current.get(viewerId) === pc
+          ) {
             void createOfferRef.current?.(viewerId, localStreamRef.current, true)
           }
         } else if (pc.connectionState === 'closed') {
           hostPeersRef.current.delete(viewerId)
           hostPendingIceRef.current.delete(viewerId)
+          hostAdaptiveRef.current.delete(viewerId)
+          hostPrevStatsRef.current.delete(viewerId)
           syncConnectedCount()
         }
       }
 
       try {
         const offer = await pc.createOffer()
-        const tunedSdp = offer.sdp ? preferHighQualityOpusSdp(offer.sdp) : offer.sdp
+        const tunedSdp = offer.sdp
+          ? tuneScreenShareSdp(offer.sdp, peerTier, viewerCount)
+          : offer.sdp
         const tunedOffer: RTCSessionDescriptionInit = {
           type: offer.type,
           sdp: tunedSdp,
@@ -345,6 +398,7 @@ export function useScreenShare({
       setLocalStream(null)
       setHasAudioTrack(false)
       setIsSharingLocally(false)
+      setQualityMetrics(DEFAULT_QUALITY_METRICS)
       setStatus('idle')
 
       if (roomId && isHost) {
@@ -384,15 +438,19 @@ export function useScreenShare({
 
     let stream: MediaStream
     try {
-      const movieDisplayOptions: DisplayMediaStreamOptions & {
+      // Request crisp 1080p @ 30 FPS at the source's native aspect ratio (no forced cropping)
+      const crispDisplayOptions: DisplayMediaStreamOptions & {
         preferCurrentTab?: boolean
         selfBrowserSurface?: string
         systemAudio?: string
       } = {
         video: {
-          width: { ideal: 1920, max: 1920 },
-          height: { ideal: 1080, max: 1080 },
-          frameRate: { ideal: VIDEO_MAX_FRAMERATE, max: VIDEO_MAX_FRAMERATE },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: {
+            ideal: QUALITY_PROFILES['1080p'].maxFramerate,
+            max: QUALITY_PROFILES['1080p'].maxFramerate,
+          },
         },
         audio: {
           echoCancellation: false,
@@ -407,7 +465,7 @@ export function useScreenShare({
       }
 
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia(movieDisplayOptions)
+        stream = await navigator.mediaDevices.getDisplayMedia(crispDisplayOptions)
       } catch (firstErr) {
         const name = firstErr instanceof DOMException ? firstErr.name : ''
         if (name === 'NotAllowedError' || name === 'AbortError') {
@@ -415,7 +473,11 @@ export function useScreenShare({
         }
         // Fallback for browsers that reject extended audio constraints
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: { ideal: VIDEO_MAX_FRAMERATE } },
+          video: {
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+            frameRate: { ideal: 30 },
+          },
           audio: true,
         })
       }
@@ -435,7 +497,8 @@ export function useScreenShare({
     const videoTrack = stream.getVideoTracks()[0]
     if (videoTrack && 'contentHint' in videoTrack) {
       try {
-        videoTrack.contentHint = 'motion'
+        // Prioritize text sharpness and screen UI clarity over webcam motion blur
+        videoTrack.contentHint = 'detail'
       } catch {}
     }
 
@@ -449,7 +512,29 @@ export function useScreenShare({
     }
     setHasAudioTrack(audioTracks.length > 0)
 
-    const label = videoTrack?.label ? videoTrack.label.slice(0, 120) : 'Shared tab'
+    const capturedWidth = getTrackWidth(stream)
+    const capturedHeight = getTrackHeight(stream)
+    const initialTier =
+      capturedWidth || capturedHeight
+        ? inferQualityTierFromDimensions(capturedWidth, capturedHeight)
+        : '1080p'
+
+    setQualityMetrics({
+      tier: initialTier,
+      width: capturedWidth,
+      height: capturedHeight,
+      fps: QUALITY_PROFILES[initialTier].maxFramerate,
+      bitrateKbps: null,
+      packetLossPct: 0,
+      jitterMs: 0,
+      rttMs: null,
+      connectionQuality: 'good',
+    })
+
+    const rawLabel = videoTrack?.label?.trim() ?? ''
+    const isOpaqueId = rawLabel.length >= 28 && !rawLabel.includes(' ')
+    const label =
+      rawLabel && !isOpaqueId ? rawLabel.slice(0, 120) : 'Shared tab'
 
     try {
       const res = await request<{
@@ -476,7 +561,8 @@ export function useScreenShare({
         active: true,
         active_engine: res.data?.screen_share?.active_engine ?? 'host_share',
         label: res.data?.screen_share?.label ?? label,
-        started_at: res.data?.screen_share?.started_at ?? new Date().toISOString(),
+        started_at:
+          res.data?.screen_share?.started_at ?? new Date().toISOString(),
         broadcaster_id: res.data?.screen_share?.broadcaster_id ?? currentUserId,
       })
 
@@ -515,7 +601,7 @@ export function useScreenShare({
     stopSharing,
   ])
 
-  // Host: connect to newly joined viewers while sharing
+  // Host: connect to newly joined viewers while sharing & rebalance per-peer upload budgets
   useEffect(() => {
     if (!isSharingLocally || !localStreamRef.current || !isHost) return
     const stream = localStreamRef.current
@@ -528,6 +614,8 @@ export function useScreenShare({
         pc.close()
         hostPeersRef.current.delete(peerId)
         hostPendingIceRef.current.delete(peerId)
+        hostAdaptiveRef.current.delete(peerId)
+        hostPrevStatsRef.current.delete(peerId)
       }
     })
     syncConnectedCount()
@@ -537,6 +625,14 @@ export function useScreenShare({
         void createOfferForViewer(viewerId, stream)
       }
     })
+
+    // Rebalance bitrate caps across active viewers when viewer count changes
+    const totalViewers = Math.max(1, activeViewerIds.size)
+    const sourceHeight = getTrackHeight(stream)
+    hostPeersRef.current.forEach((pc, peerId) => {
+      const tier = hostAdaptiveRef.current.get(peerId)?.tier ?? '1080p'
+      void applyScreenShareSenderParameters(pc, tier, sourceHeight, totalViewers)
+    })
   }, [
     createOfferForViewer,
     currentUserId,
@@ -545,6 +641,219 @@ export function useScreenShare({
     memberIds,
     syncConnectedCount,
   ])
+
+  // Host: per-peer adaptive quality monitoring loop using WebRTC getStats()
+  useEffect(() => {
+    if (!isSharingLocally || !isHost) return
+
+    let active = true
+
+    const inspectHostStats = async () => {
+      const stream = localStreamRef.current
+      if (!active || !stream) return
+
+      const sourceHeight = getTrackHeight(stream)
+      const sourceWidth = getTrackWidth(stream)
+      const viewerCount = Math.max(1, hostPeersRef.current.size)
+
+      let bestWidth: number | null = sourceWidth
+      let bestHeight: number | null = sourceHeight
+      let bestFps: number | null = null
+      let bestBitrateKbps: number | null = null
+      let worstLoss = 0
+      let worstJitter = 0
+      let worstRtt = 0
+      let anyConnectedStats = false
+      let aggregateTier: ScreenShareQualityTier =
+        sourceHeight || sourceWidth
+          ? inferQualityTierFromDimensions(sourceWidth, sourceHeight)
+          : '1080p'
+
+      const nowMs = Date.now()
+
+      for (const [peerId, pc] of hostPeersRef.current.entries()) {
+        if (
+          pc.connectionState !== 'connected' ||
+          typeof pc.getStats !== 'function'
+        ) {
+          continue
+        }
+
+        try {
+          const report = await pc.getStats()
+          if (!active) return
+
+          let bytesSent = 0
+          let packetsSent = 0
+          let timestamp = nowMs
+          let encodedWidth: number | null = null
+          let encodedHeight: number | null = null
+          let fps: number | null = null
+          let qualityLimitationReason: string | null = null
+          let packetsLost = 0
+          let jitterMs = 0
+          let rttMs = 0
+          let availableOutgoingBitrateBps: number | null = null
+
+          report.forEach((stat) => {
+            const s = stat as Record<string, unknown>
+            if (
+              s.type === 'outbound-rtp' &&
+              (s.kind === 'video' || s.mediaType === 'video')
+            ) {
+              bytesSent = Number(s.bytesSent ?? 0)
+              packetsSent = Number(s.packetsSent ?? 0)
+              timestamp = Number(s.timestamp ?? nowMs)
+              if (typeof s.frameWidth === 'number' && s.frameWidth > 0) {
+                encodedWidth = s.frameWidth
+              }
+              if (typeof s.frameHeight === 'number' && s.frameHeight > 0) {
+                encodedHeight = s.frameHeight
+              }
+              if (typeof s.framesPerSecond === 'number') {
+                fps = Math.round(s.framesPerSecond)
+              }
+              if (typeof s.qualityLimitationReason === 'string') {
+                qualityLimitationReason = s.qualityLimitationReason
+              }
+            } else if (
+              s.type === 'remote-inbound-rtp' &&
+              (s.kind === 'video' || s.mediaType === 'video')
+            ) {
+              packetsLost = Math.max(0, Number(s.packetsLost ?? 0))
+              if (typeof s.jitter === 'number') {
+                jitterMs = Math.round(s.jitter * 1000)
+              }
+              if (typeof s.roundTripTime === 'number') {
+                rttMs = Math.round(s.roundTripTime * 1000)
+              }
+            } else if (
+              s.type === 'candidate-pair' &&
+              (s.state === 'succeeded' || s.nominated === true)
+            ) {
+              if (typeof s.availableOutgoingBitrate === 'number') {
+                availableOutgoingBitrateBps = s.availableOutgoingBitrate
+              }
+              if (rttMs === 0 && typeof s.currentRoundTripTime === 'number') {
+                rttMs = Math.round(s.currentRoundTripTime * 1000)
+              }
+            }
+          })
+
+          const prev = hostPrevStatsRef.current.get(peerId)
+          let bitrateKbps: number | null = null
+          let packetLossPct = 0
+
+          if (prev && timestamp > prev.timestamp) {
+            const dtSec = (timestamp - prev.timestamp) / 1000
+            const dBytes = Math.max(0, bytesSent - prev.bytesSent)
+            bitrateKbps = Math.round((dBytes * 8) / dtSec / 1000)
+
+            const dSent = Math.max(0, packetsSent - prev.packetsSent)
+            const dLost = Math.max(0, packetsLost - prev.packetsLost)
+            if (dSent + dLost > 0) {
+              packetLossPct = Math.round((dLost / (dSent + dLost)) * 1000) / 10
+            }
+          }
+
+          hostPrevStatsRef.current.set(peerId, {
+            bytesSent,
+            timestamp,
+            packetsSent,
+            packetsLost,
+          })
+
+          const sample: PeerStatsSample = {
+            packetLossPct,
+            jitterMs,
+            rttMs,
+            availableOutgoingBitrateBps,
+            qualityLimitationReason,
+            encodedWidth,
+            encodedHeight,
+            fps,
+            bitrateKbps,
+          }
+
+          const currentState =
+            hostAdaptiveRef.current.get(peerId) ??
+            createInitialAdaptivePeerState(aggregateTier)
+          const decision = evaluateAdaptiveQuality(
+            currentState,
+            sample,
+            viewerCount,
+            nowMs,
+          )
+          hostAdaptiveRef.current.set(peerId, decision.state)
+
+          if (decision.changed) {
+            await applyScreenShareSenderParameters(
+              pc,
+              decision.nextTier,
+              sourceHeight,
+              viewerCount,
+            )
+          }
+
+          anyConnectedStats = true
+          if (encodedWidth && encodedHeight) {
+            bestWidth = encodedWidth
+            bestHeight = encodedHeight
+            aggregateTier = inferQualityTierFromDimensions(
+              encodedWidth,
+              encodedHeight,
+            )
+          } else {
+            aggregateTier = decision.nextTier
+          }
+          if (fps !== null) bestFps = fps
+          if (bitrateKbps !== null) bestBitrateKbps = bitrateKbps
+          worstLoss = Math.max(worstLoss, packetLossPct)
+          worstJitter = Math.max(worstJitter, jitterMs)
+          worstRtt = Math.max(worstRtt, rttMs)
+        } catch {
+          // Ignore transient getStats failures on closing peer
+        }
+      }
+
+      if (!active) return
+
+      if (anyConnectedStats) {
+        setQualityMetrics({
+          tier: aggregateTier,
+          width: bestWidth,
+          height: bestHeight,
+          fps: bestFps,
+          bitrateKbps: bestBitrateKbps,
+          packetLossPct: worstLoss,
+          jitterMs: worstJitter,
+          rttMs: worstRtt || null,
+          connectionQuality: classifyConnectionQuality({
+            packetLossPct: worstLoss,
+            jitterMs: worstJitter,
+            rttMs: worstRtt,
+            qualityLimitationReason: null,
+          }),
+        })
+      } else if (sourceWidth || sourceHeight) {
+        setQualityMetrics((prev) => ({
+          ...prev,
+          tier: inferQualityTierFromDimensions(sourceWidth, sourceHeight),
+          width: sourceWidth,
+          height: sourceHeight,
+        }))
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      void inspectHostStats()
+    }, HOST_STATS_INTERVAL_MS)
+
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [isHost, isSharingLocally])
 
   // Host: fetch incoming viewer answers and ICE candidates (Reverb-triggered + fallback interval)
   useEffect(() => {
@@ -581,6 +890,16 @@ export function useScreenShare({
                   type: 'answer',
                   sdp: normalizeSdp(msg.data.sdp),
                 })
+                // Re-apply sender encoding parameters after SDP negotiation completes
+                const peerTier =
+                  hostAdaptiveRef.current.get(msg.from)?.tier ?? '1080p'
+                await applyScreenShareSenderParameters(
+                  pc,
+                  peerTier,
+                  getTrackHeight(localStreamRef.current),
+                  Math.max(1, hostPeersRef.current.size),
+                )
+
                 const queued = hostPendingIceRef.current.get(msg.from) ?? []
                 hostPendingIceRef.current.delete(msg.from)
                 for (const candidate of queued) {
@@ -634,7 +953,12 @@ export function useScreenShare({
 
   // Viewer: receive host's WebRTC offer + ICE and display read-only live stream
   useEffect(() => {
-    if (!roomId || !isViewerOfActiveShare || isClosed || !screenSharingBroadcasterId) {
+    if (
+      !roomId ||
+      !isViewerOfActiveShare ||
+      isClosed ||
+      !screenSharingBroadcasterId
+    ) {
       pollViewerRef.current = null
       return
     }
@@ -695,7 +1019,7 @@ export function useScreenShare({
         } else if (pc.connectionState === 'failed') {
           setStatus('error')
           setError(
-            'Connection to the host’s shared tab dropped. Check your network or ask the host to restart sharing if it does not recover.',
+            'Connection to the host’s shared tab dropped. Click Reconnect or ask the host to restart sharing if it does not recover.',
           )
         }
       }
@@ -712,7 +1036,9 @@ export function useScreenShare({
       }
 
       const answer = await pc.createAnswer()
-      const tunedSdp = answer.sdp ? preferHighQualityOpusSdp(answer.sdp) : answer.sdp
+      const tunedSdp = answer.sdp
+        ? tuneScreenShareSdp(answer.sdp, '1080p', 1)
+        : answer.sdp
       const tunedAnswer: RTCSessionDescriptionInit = {
         type: answer.type,
         sdp: tunedSdp,
@@ -792,7 +1118,130 @@ export function useScreenShare({
     roomId,
     screenSharingBroadcasterId,
     sendSignal,
+    viewerReconnectNonce,
   ])
+
+  // Viewer: read live inbound WebRTC stats (resolution, FPS, bitrate, loss, jitter)
+  useEffect(() => {
+    if (!isViewerOfActiveShare || isClosed) return
+
+    let active = true
+
+    const inspectViewerStats = async () => {
+      const pc = viewerPcRef.current
+      if (!active || !pc || typeof pc.getStats !== 'function') return
+
+      try {
+        const report = await pc.getStats()
+        if (!active) return
+
+        let bytesReceived = 0
+        let packetsReceived = 0
+        let packetsLost = 0
+        let timestamp = Date.now()
+        let width: number | null = null
+        let height: number | null = null
+        let fps: number | null = null
+        let jitterMs = 0
+        let rttMs = 0
+
+        report.forEach((stat) => {
+          const s = stat as Record<string, unknown>
+          if (
+            s.type === 'inbound-rtp' &&
+            (s.kind === 'video' || s.mediaType === 'video')
+          ) {
+            bytesReceived = Number(s.bytesReceived ?? 0)
+            packetsReceived = Number(s.packetsReceived ?? 0)
+            packetsLost = Math.max(0, Number(s.packetsLost ?? 0))
+            timestamp = Number(s.timestamp ?? timestamp)
+            if (typeof s.frameWidth === 'number' && s.frameWidth > 0) {
+              width = s.frameWidth
+            }
+            if (typeof s.frameHeight === 'number' && s.frameHeight > 0) {
+              height = s.frameHeight
+            }
+            if (typeof s.framesPerSecond === 'number') {
+              fps = Math.round(s.framesPerSecond)
+            }
+            if (typeof s.jitter === 'number') {
+              jitterMs = Math.round(s.jitter * 1000)
+            }
+          } else if (
+            s.type === 'candidate-pair' &&
+            (s.state === 'succeeded' || s.nominated === true)
+          ) {
+            if (typeof s.currentRoundTripTime === 'number') {
+              rttMs = Math.round(s.currentRoundTripTime * 1000)
+            }
+          }
+        })
+
+        const prev = viewerPrevStatsRef.current
+        let bitrateKbps: number | null = null
+        let packetLossPct = 0
+
+        if (prev && timestamp > prev.timestamp) {
+          const dtSec = (timestamp - prev.timestamp) / 1000
+          const dBytes = Math.max(0, bytesReceived - prev.bytesReceived)
+          bitrateKbps = Math.round((dBytes * 8) / dtSec / 1000)
+
+          const dRecv = Math.max(0, packetsReceived - prev.packetsReceived)
+          const dLost = Math.max(0, packetsLost - prev.packetsLost)
+          if (dRecv + dLost > 0) {
+            packetLossPct = Math.round((dLost / (dRecv + dLost)) * 1000) / 10
+          }
+        }
+
+        viewerPrevStatsRef.current = {
+          bytesReceived,
+          timestamp,
+          packetsReceived,
+          packetsLost,
+        }
+
+        if (width || height || bitrateKbps !== null) {
+          setQualityMetrics({
+            tier:
+              width || height
+                ? inferQualityTierFromDimensions(width, height)
+                : '720p',
+            width,
+            height,
+            fps,
+            bitrateKbps,
+            packetLossPct,
+            jitterMs,
+            rttMs: rttMs || null,
+            connectionQuality: classifyConnectionQuality({
+              packetLossPct,
+              jitterMs,
+              rttMs,
+              qualityLimitationReason: null,
+            }),
+          })
+        }
+      } catch {
+        // Ignore transient getStats failures
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      void inspectViewerStats()
+    }, VIEWER_STATS_INTERVAL_MS)
+
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [isClosed, isViewerOfActiveShare])
+
+  const reconnectViewer = useCallback(() => {
+    setError(null)
+    setStatus('connecting')
+    closeViewerPeer()
+    setViewerReconnectNonce((n) => n + 1)
+  }, [closeViewerPeer])
 
   // Immediately fetch queued signaling messages whenever Reverb pushes a nudge
   useEffect(() => {
@@ -814,6 +1263,8 @@ export function useScreenShare({
   // Cleanup on unmount
   useEffect(() => {
     const hostPeers = hostPeersRef.current
+    const hostAdaptive = hostAdaptiveRef.current
+    const hostPrevStats = hostPrevStatsRef.current
     return () => {
       const stream = localStreamRef.current
       if (stream) {
@@ -822,6 +1273,8 @@ export function useScreenShare({
       }
       hostPeers.forEach((pc) => pc.close())
       hostPeers.clear()
+      hostAdaptive.clear()
+      hostPrevStats.clear()
       if (viewerPcRef.current) {
         viewerPcRef.current.close()
         viewerPcRef.current = null
@@ -846,9 +1299,11 @@ export function useScreenShare({
     remoteStream: effectiveRemoteStream,
     status: effectiveStatus,
     connectedViewerCount,
+    qualityMetrics,
     error,
     startSharing,
     stopSharing,
+    reconnectViewer,
     clearError: () => setError(null),
   }
 }

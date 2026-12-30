@@ -59,6 +59,10 @@ import {
 import { resolvePlaybackStrategy } from '../lib/playback/engineResolver'
 import type { PlaybackState, PlayerAdapter } from '../lib/player/types'
 import { detectVideoSource } from '../lib/videoSource'
+import {
+  inferQualityTierFromDimensions,
+  type ScreenShareQualityMetrics,
+} from '../lib/webrtc/screenShareQuality'
 import { WebRTCProvider } from '../lib/webrtc/webrtcContext'
 
 interface RoomDetails {
@@ -112,27 +116,66 @@ interface RoomMember {
   voice_blocked_at?: string | null
 }
 
+function formatQualityBadgeLabel(
+  metrics: ScreenShareQualityMetrics | undefined,
+  videoSize: { width: number; height: number } | null,
+): string {
+  const width = metrics?.width ?? videoSize?.width ?? null
+  const height = metrics?.height ?? videoSize?.height ?? null
+  const tier =
+    width || height
+      ? inferQualityTierFromDimensions(width, height)
+      : (metrics?.tier ?? '1080p')
+  const fpsPart = metrics?.fps && metrics.fps > 0 ? ` · ${metrics.fps} FPS` : ''
+  return `${tier}${fpsPart}`
+}
+
 function StreamVideo({
   stream,
   muted,
   label,
+  qualityMetrics,
 }: {
   stream: MediaStream
   muted: boolean
   label: string
+  qualityMetrics?: ScreenShareQualityMetrics
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [viewerMuted, setViewerMuted] = useState(false)
   const [viewerVolume, setViewerVolume] = useState(1)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [videoSize, setVideoSize] = useState<{ width: number; height: number } | null>(
+    null,
+  )
 
+  const viewerMutedRef = useRef(viewerMuted)
+  const viewerVolumeRef = useRef(viewerVolume)
+
+  useEffect(() => {
+    viewerMutedRef.current = viewerMuted
+    viewerVolumeRef.current = viewerVolume
+  }, [viewerMuted, viewerVolume])
+
+  // Attach MediaStream ONLY when `stream` or `muted` changes (never on volume drag!)
   useEffect(() => {
     const el = videoRef.current
     if (!el) return
     el.srcObject = stream
-    el.muted = muted ? true : viewerMuted
-    el.volume = viewerVolume
+    el.muted = muted ? true : viewerMutedRef.current
+    el.volume = viewerVolumeRef.current
+
+    const handleDimensions = () => {
+      if (el.videoWidth > 0 && el.videoHeight > 0) {
+        setVideoSize({ width: el.videoWidth, height: el.videoHeight })
+      }
+    }
+
+    el.addEventListener('loadedmetadata', handleDimensions)
+    el.addEventListener('resize', handleDimensions)
+
     const playPromise = el.play()
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {
@@ -144,7 +187,30 @@ function StreamVideo({
         }
       })
     }
-  }, [muted, stream, viewerMuted, viewerVolume])
+
+    return () => {
+      el.removeEventListener('loadedmetadata', handleDimensions)
+      el.removeEventListener('resize', handleDimensions)
+    }
+  }, [muted, stream])
+
+  // Sync mute & volume without resetting el.srcObject
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    el.muted = muted ? true : viewerMuted
+    el.volume = viewerVolume
+  }, [muted, viewerMuted, viewerVolume])
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement))
+    }
+    document.addEventListener('fullscreenchange', handleFsChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange)
+    }
+  }, [])
 
   const handleManualPlay = () => {
     const el = videoRef.current
@@ -172,20 +238,40 @@ function StreamVideo({
   }
 
   const handleFullscreen = () => {
-    const target = containerRef.current ?? videoRef.current
-    if (!target) return
+    const container = containerRef.current
+    const videoEl = videoRef.current as
+      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+      | null
+    if (!container && !videoEl) return
     if (document.fullscreenElement) {
       void document.exitFullscreen()
-    } else if (typeof target.requestFullscreen === 'function') {
-      void target.requestFullscreen()
+    } else if (container && typeof container.requestFullscreen === 'function') {
+      void container.requestFullscreen()
+    } else if (videoEl && typeof videoEl.requestFullscreen === 'function') {
+      void videoEl.requestFullscreen()
+    } else if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
+      // iOS Safari native video fullscreen fallback
+      videoEl.webkitEnterFullscreen()
     }
   }
+
+  const qualityLabel = formatQualityBadgeLabel(qualityMetrics, videoSize)
+  const qualityTone =
+    qualityMetrics?.connectionQuality === 'poor'
+      ? 'bg-red-500/20 text-red-200 border-red-500/40'
+      : qualityMetrics?.connectionQuality === 'fair'
+        ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+        : 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
 
   return (
     <div className="space-y-3">
       <div
         ref={containerRef}
-        className="relative aspect-video w-full overflow-hidden rounded-xl border border-slate-800 bg-black"
+        className={`relative w-full overflow-hidden bg-black flex items-center justify-center ${
+          isFullscreen
+            ? 'h-screen w-screen rounded-none border-0'
+            : 'aspect-video rounded-xl border border-slate-800'
+        }`}
       >
         <video
           ref={videoRef}
@@ -193,8 +279,15 @@ function StreamVideo({
           playsInline
           muted={muted || viewerMuted}
           aria-label={label}
-          className="h-full w-full bg-black object-contain select-none pointer-events-none"
+          className="max-h-full max-w-full h-full w-full bg-black object-contain select-none pointer-events-none"
         />
+        <span
+          aria-label="Screen share quality"
+          className={`pointer-events-none absolute top-2.5 right-2.5 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold backdrop-blur-sm ${qualityTone}`}
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-current" />
+          {qualityLabel}
+        </span>
       </div>
 
       {!muted && (
@@ -235,17 +328,19 @@ function StreamVideo({
             />
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-400">Read-only live stream</span>
+            <span className="text-xs text-slate-400">
+              {qualityLabel} · Read-only
+            </span>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              aria-label="Fullscreen"
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
               onClick={handleFullscreen}
               className="gap-1 text-xs"
             >
               <Maximize className="h-3.5 w-3.5" aria-hidden="true" />
-              Fullscreen
+              {isFullscreen ? 'Exit' : 'Fullscreen'}
             </Button>
           </div>
         </div>
@@ -292,10 +387,12 @@ function VideoStage({
   remoteStream,
   screenShareStatus,
   screenShareError,
+  screenShareQuality,
   connectedViewerCount,
   screenShareSupported,
   onStartScreenShare,
   onStopScreenShare,
+  onReconnectScreenShare,
   playbackState,
   playerError,
   commandError,
@@ -338,10 +435,12 @@ function VideoStage({
   remoteStream: MediaStream | null
   screenShareStatus: string
   screenShareError: string | null
+  screenShareQuality?: ScreenShareQualityMetrics
   connectedViewerCount: number
   screenShareSupported: boolean
   onStartScreenShare: () => void
   onStopScreenShare: () => void
+  onReconnectScreenShare?: () => void
   playbackState: PlaybackState | null
   playerError: string | null
   commandError: string | null
@@ -385,16 +484,23 @@ function VideoStage({
 
   // Priority 2 (Active Host Broadcast): Host is sharing an authorized browser tab locally
   if (isHost && isSharingLocally && localStream) {
+    const bitrateSummary = screenShareQuality?.bitrateKbps
+      ? ` · ${(screenShareQuality.bitrateKbps / 1000).toFixed(1)} Mbps`
+      : ''
+    const tierSummary = `${screenShareQuality?.tier ?? '1080p'}${
+      screenShareQuality?.fps ? ` ${screenShareQuality.fps} FPS` : ''
+    }${bitrateSummary}`
+
     return (
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2 text-sm text-emerald-200">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="font-medium">
+          <div className="flex flex-wrap items-center gap-2 text-sm text-emerald-200 min-w-0 flex-1">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="font-medium break-words [overflow-wrap:anywhere] min-w-0">
               Sharing tab: {screenShareLabel ?? 'Shared tab'}
             </span>
             <span className="text-xs text-emerald-300/80">
-              ({connectedViewerCount} {connectedViewerCount === 1 ? 'viewer' : 'viewers'} connected · 720p–1080p adaptive 30 FPS)
+              ({connectedViewerCount} {connectedViewerCount === 1 ? 'viewer' : 'viewers'} connected · {tierSummary})
             </span>
           </div>
           <Button
@@ -416,9 +522,10 @@ function VideoStage({
           stream={localStream}
           muted={true}
           label="Local shared tab preview"
+          qualityMetrics={screenShareQuality}
         />
         <p className="text-xs text-slate-400">
-          Your local preview is muted to prevent echo. Viewers receive your live video and audio in read-only mode and cannot click or scroll your tab.
+          Your local preview is muted to prevent echo. Adaptive clarity automatically scales between 1080p, 720p, and 480p per viewer to keep text crisp without freezing.
         </p>
       </div>
     )
@@ -429,13 +536,29 @@ function VideoStage({
     return (
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-purple-500/40 bg-purple-500/10 px-4 py-2.5">
-          <div className="flex items-center gap-2 text-sm text-purple-100">
-            <span className="h-2.5 w-2.5 rounded-full bg-purple-400 animate-pulse" />
-            <span className="font-medium">
+          <div className="flex items-center gap-2 text-sm text-purple-100 min-w-0 flex-1">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-purple-400 animate-pulse" />
+            <span className="font-medium break-words [overflow-wrap:anywhere] min-w-0">
               Host is sharing a tab: {screenShareLabel ?? 'Shared tab'}
             </span>
           </div>
-          <Badge variant="secondary">Live · Read-only</Badge>
+          <div className="flex items-center gap-2">
+            <Badge variant="secondary">
+              {screenShareQuality?.tier ?? '1080p'} · Live
+            </Badge>
+            {onReconnectScreenShare && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onReconnectScreenShare}
+                className="h-7 px-2 text-xs gap-1"
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                Reconnect
+              </Button>
+            )}
+          </div>
         </div>
 
         {remoteStream ? (
@@ -443,6 +566,7 @@ function VideoStage({
             stream={remoteStream}
             muted={false}
             label="Shared tab stream"
+            qualityMetrics={screenShareQuality}
           />
         ) : (
           <div className="aspect-video w-full rounded-xl border border-slate-800 bg-slate-950 flex flex-col items-center justify-center p-6 text-center gap-3">
@@ -2419,10 +2543,12 @@ export function WatchRoom() {
               remoteStream={screenShare.remoteStream}
               screenShareStatus={screenShare.status}
               screenShareError={screenShare.error}
+              screenShareQuality={screenShare.qualityMetrics}
               connectedViewerCount={screenShare.connectedViewerCount}
               screenShareSupported={screenShare.isSupported}
               onStartScreenShare={() => void screenShare.startSharing()}
               onStopScreenShare={() => void screenShare.stopSharing()}
+              onReconnectScreenShare={() => screenShare.reconnectViewer()}
               playbackState={playbackSync.playbackState}
               playerError={playbackSync.playerError}
               commandError={playbackSync.commandError}
