@@ -60,9 +60,14 @@ import { resolvePlaybackStrategy } from '../lib/playback/engineResolver'
 import type { PlaybackState, PlayerAdapter } from '../lib/player/types'
 import { detectVideoSource } from '../lib/videoSource'
 import {
+  DEFAULT_AUDIO_DUCKING_CONFIG,
+  stepDuckingMultiplier,
+} from '../lib/audio/audioDucking'
+import {
   inferQualityTierFromDimensions,
   type ScreenShareQualityMetrics,
 } from '../lib/webrtc/screenShareQuality'
+import { useWebRTC } from '../context/WebRTCContext'
 import { WebRTCProvider } from '../lib/webrtc/webrtcContext'
 
 interface RoomDetails {
@@ -141,6 +146,8 @@ function StreamVideo({
   label: string
   qualityMetrics?: ScreenShareQualityMetrics
 }) {
+  const { duckingTargetMultiplier, isMovieDucked, selectedOutputId } =
+    useWebRTC()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
@@ -153,19 +160,25 @@ function StreamVideo({
 
   const viewerMutedRef = useRef(viewerMuted)
   const viewerVolumeRef = useRef(viewerVolume)
+  const appliedDuckRef = useRef(1)
 
   useEffect(() => {
     viewerMutedRef.current = viewerMuted
     viewerVolumeRef.current = viewerVolume
   }, [viewerMuted, viewerVolume])
 
-  // Attach MediaStream ONLY when `stream` or `muted` changes (never on volume drag!)
+  // Attach MediaStream ONLY when `stream` or `muted` changes (never on volume drag or ducking!)
   useEffect(() => {
-    const el = videoRef.current
+    const el = videoRef.current as
+      | (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> })
+      | null
     if (!el) return
     el.srcObject = stream
     el.muted = muted ? true : viewerMutedRef.current
-    el.volume = viewerVolumeRef.current
+    el.volume = Math.max(
+      0,
+      Math.min(1, viewerVolumeRef.current * appliedDuckRef.current),
+    )
 
     const handleDimensions = () => {
       if (el.videoWidth > 0 && el.videoHeight > 0) {
@@ -194,13 +207,63 @@ function StreamVideo({
     }
   }, [muted, stream])
 
-  // Sync mute & volume without resetting el.srcObject
+  // Apply selected speaker output device without interrupting video playback
+  useEffect(() => {
+    if (muted || !selectedOutputId) return
+    const el = videoRef.current as
+      | (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> })
+      | null
+    if (el && typeof el.setSinkId === 'function') {
+      void el.setSinkId(selectedOutputId).catch(() => {})
+    }
+  }, [muted, selectedOutputId])
+
+  // Sync mute & user volume immediately (always scaled by active ducking multiplier,
+  // never overwriting the user's slider value)
   useEffect(() => {
     const el = videoRef.current
     if (!el) return
     el.muted = muted ? true : viewerMuted
-    el.volume = viewerVolume
+    el.volume = Math.max(
+      0,
+      Math.min(1, viewerVolume * appliedDuckRef.current),
+    )
   }, [muted, viewerMuted, viewerVolume])
+
+  // Smooth fade-down (~150 ms) and fade-up (~500 ms) for Automatic Audio Ducking
+  useEffect(() => {
+    if (muted) return
+    let rafId: number | null = null
+    let lastTs = performance.now()
+
+    const tick = (now: number) => {
+      const dt = Math.max(0, Math.min(100, now - lastTs))
+      lastTs = now
+      const next = stepDuckingMultiplier(
+        appliedDuckRef.current,
+        duckingTargetMultiplier,
+        dt,
+        DEFAULT_AUDIO_DUCKING_CONFIG,
+      )
+      appliedDuckRef.current = next
+      if (videoRef.current) {
+        videoRef.current.volume = Math.max(
+          0,
+          Math.min(1, viewerVolumeRef.current * next),
+        )
+      }
+      if (Math.abs(next - duckingTargetMultiplier) >= 0.003) {
+        rafId = window.requestAnimationFrame(tick)
+      }
+    }
+
+    rafId = window.requestAnimationFrame(tick)
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+      }
+    }
+  }, [duckingTargetMultiplier, muted])
 
   useEffect(() => {
     const handleFsChange = () => {
@@ -216,7 +279,8 @@ function StreamVideo({
     const el = videoRef.current
     if (!el) return
     el.muted = false
-    el.volume = viewerVolume > 0 ? viewerVolume : 1
+    const baseVol = viewerVolume > 0 ? viewerVolume : 1
+    el.volume = Math.max(0, Math.min(1, baseVol * appliedDuckRef.current))
     setViewerMuted(false)
     void el
       .play()
@@ -320,12 +384,23 @@ function StreamVideo({
                 setViewerVolume(v)
                 if (v > 0 && viewerMuted) setViewerMuted(false)
                 if (videoRef.current) {
-                  videoRef.current.volume = v
+                  videoRef.current.volume = Math.max(
+                    0,
+                    Math.min(1, v * appliedDuckRef.current),
+                  )
                   videoRef.current.muted = v === 0
                 }
               }}
               className="w-24 accent-purple-500"
             />
+            {isMovieDucked && !viewerMuted && (
+              <span
+                aria-label="Audio ducking active"
+                className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200"
+              >
+                Ducked
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <span className="text-xs text-slate-400">

@@ -11,6 +11,11 @@ import {
 import { Alert } from './ui/Alert'
 import { Badge } from './ui/Badge'
 import { Button } from './ui/Button'
+import { useWebRTC } from '../context/WebRTCContext'
+import {
+  DEFAULT_AUDIO_DUCKING_CONFIG,
+  stepDuckingMultiplier,
+} from '../lib/audio/audioDucking'
 import { Html5PlayerAdapter } from '../lib/player/html5Adapter'
 import { VimeoPlayerAdapter } from '../lib/player/vimeoAdapter'
 import { YouTubePlayerAdapter } from '../lib/player/youtubeAdapter'
@@ -73,8 +78,11 @@ export function SyncedVideoPlayer({
 }: SyncedVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const embedContainerRef = useRef<HTMLDivElement | null>(null)
+  const adapterRef = useRef<PlayerAdapter | null>(null)
+  const appliedDuckRef = useRef(1)
   const [scrubValueMs, setScrubValueMs] = useState<number | null>(null)
   const [readySourceUrl, setReadySourceUrl] = useState<string | null>(null)
+  const { duckingTargetMultiplier } = useWebRTC()
   const sdkReady = readySourceUrl === sourceUrl
 
   useEffect(() => {
@@ -99,6 +107,7 @@ export function SyncedVideoPlayer({
       offReady = adapter.onReady(() => setReadySourceUrl(sourceUrl))
     }
 
+    adapterRef.current = adapter
     onAdapterChange(adapter)
 
     if (adapter && sourceUrl) {
@@ -107,10 +116,41 @@ export function SyncedVideoPlayer({
 
     return () => {
       offReady?.()
+      adapterRef.current = null
       onAdapterChange(null)
       adapter?.destroy()
     }
   }, [onAdapterChange, provider, sourceUrl])
+
+  // Smooth non-destructive audio ducking on native synced movie players
+  useEffect(() => {
+    let rafId: number | null = null
+    let lastTs = performance.now()
+
+    const tick = (now: number) => {
+      const dt = Math.max(0, Math.min(100, now - lastTs))
+      lastTs = now
+      const next = stepDuckingMultiplier(
+        appliedDuckRef.current,
+        duckingTargetMultiplier,
+        dt,
+        DEFAULT_AUDIO_DUCKING_CONFIG,
+      )
+      appliedDuckRef.current = next
+      adapterRef.current?.setDuckingMultiplier?.(next)
+
+      if (Math.abs(next - duckingTargetMultiplier) >= 0.003) {
+        rafId = window.requestAnimationFrame(tick)
+      }
+    }
+
+    rafId = window.requestAnimationFrame(tick)
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+      }
+    }
+  }, [duckingTargetMultiplier])
 
   const isPlaying = Boolean(playbackState?.is_playing)
   const currentRate = playbackState?.playback_rate ?? 1

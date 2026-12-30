@@ -50,7 +50,8 @@ export interface AdaptiveDecision {
   state: AdaptivePeerState
 }
 
-export const SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS = 128_000
+// High-clarity 48 kHz stereo Opus movie audio (no DTX dropouts, room for FEC)
+export const SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS = 192_000
 
 export const QUALITY_PROFILES: Record<
   ScreenShareQualityTier,
@@ -276,8 +277,7 @@ export function evaluateAdaptiveQuality(
 }
 
 /**
- * Prefer VP9 and H.264 video codecs over VP8 when supported by the browser,
- * as VP9/H.264 deliver much sharper screen text and lower compression blur.
+ * Prefer VP9/H.264 for crisp screen video and Opus for high-fidelity stereo movie audio.
  */
 export function applyPreferredVideoCodecs(pc: RTCPeerConnection): void {
   if (
@@ -289,25 +289,34 @@ export function applyPreferredVideoCodecs(pc: RTCPeerConnection): void {
   }
 
   try {
-    const capabilities = RTCRtpSender.getCapabilities('video')
-    if (!capabilities?.codecs?.length) return
+    const videoCaps = RTCRtpSender.getCapabilities('video')
+    const audioCaps = RTCRtpSender.getCapabilities('audio')
 
-    const preferredOrder = ['video/vp9', 'video/h264', 'video/av1', 'video/vp8']
-    const sorted = [...capabilities.codecs].sort((a, b) => {
-      const ia = preferredOrder.indexOf(a.mimeType.toLowerCase())
-      const ib = preferredOrder.indexOf(b.mimeType.toLowerCase())
-      const ra = ia === -1 ? 99 : ia
-      const rb = ib === -1 ? 99 : ib
-      return ra - rb
-    })
+    const videoOrder = ['video/vp9', 'video/h264', 'video/av1', 'video/vp8']
+    const sortedVideo = videoCaps?.codecs?.length
+      ? [...videoCaps.codecs].sort((a, b) => {
+          const ia = videoOrder.indexOf(a.mimeType.toLowerCase())
+          const ib = videoOrder.indexOf(b.mimeType.toLowerCase())
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
+        })
+      : null
+
+    const sortedAudio = audioCaps?.codecs?.length
+      ? [...audioCaps.codecs].sort((a, b) => {
+          const aOpus = a.mimeType.toLowerCase() === 'audio/opus' ? 0 : 1
+          const bOpus = b.mimeType.toLowerCase() === 'audio/opus' ? 0 : 1
+          return aOpus - bOpus
+        })
+      : null
 
     for (const transceiver of pc.getTransceivers()) {
-      const kind = transceiver.sender?.track?.kind ?? transceiver.receiver?.track?.kind
-      if (
-        kind === 'video' &&
-        typeof transceiver.setCodecPreferences === 'function'
-      ) {
-        transceiver.setCodecPreferences(sorted)
+      if (typeof transceiver.setCodecPreferences !== 'function') continue
+      const kind =
+        transceiver.sender?.track?.kind ?? transceiver.receiver?.track?.kind
+      if (kind === 'video' && sortedVideo) {
+        transceiver.setCodecPreferences(sortedVideo)
+      } else if (kind === 'audio' && sortedAudio) {
+        transceiver.setCodecPreferences(sortedAudio)
       }
     }
   } catch {
@@ -359,6 +368,19 @@ export async function applyScreenShareSenderParameters(
         ).networkPriority = 'high'
       } else if (kind === 'audio') {
         params.encodings[0].maxBitrate = SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS
+        // Audio MUST stay high priority so 1080p video bursts never starve or stutter movie sound
+        ;(
+          params.encodings[0] as RTCRtpEncodingParameters & {
+            priority?: string
+            networkPriority?: string
+          }
+        ).priority = 'high'
+        ;(
+          params.encodings[0] as RTCRtpEncodingParameters & {
+            priority?: string
+            networkPriority?: string
+          }
+        ).networkPriority = 'high'
       }
 
       await sender.setParameters(params)
@@ -397,7 +419,7 @@ export function tuneScreenShareSdp(
 ): string {
   let out = sdp
 
-  // 1. Clean stereo Opus audio for tab sound
+  // 1. Clean 48 kHz stereo Opus movie audio (disable DTX so quiet scenes never chop out)
   const opusMatch = out.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i)
   if (opusMatch) {
     const payloadType = opusMatch[1]
@@ -409,14 +431,30 @@ export function tuneScreenShareSdp(
         if (!next.includes('sprop-stereo=')) next += ';sprop-stereo=1'
         if (!next.includes('maxaveragebitrate=')) {
           next += `;maxaveragebitrate=${SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS}`
+        } else {
+          next = next.replace(
+            /maxaveragebitrate=\d+/i,
+            `maxaveragebitrate=${SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS}`,
+          )
         }
         if (!next.includes('useinbandfec=')) next += ';useinbandfec=1'
+        if (!next.includes('usedtx=')) {
+          next += ';usedtx=0'
+        } else {
+          next = next.replace(/usedtx=\d+/i, 'usedtx=0')
+        }
+        if (!next.includes('maxplaybackrate=')) {
+          next += ';maxplaybackrate=48000'
+        }
+        if (!next.includes('sprop-maxcapturerate=')) {
+          next += ';sprop-maxcapturerate=48000'
+        }
         return next
       })
     } else {
       out = out.replace(
         new RegExp(`(a=rtpmap:${payloadType}\\s+opus\\/48000\\/2)`, 'i'),
-        `$1\r\na=fmtp:${payloadType} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=${SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS}`,
+        `$1\r\na=fmtp:${payloadType} minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxplaybackrate=48000;sprop-maxcapturerate=48000;maxaveragebitrate=${SCREEN_SHARE_AUDIO_MAX_BITRATE_BPS}`,
       )
     }
   }

@@ -205,7 +205,13 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                   className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-xs hover:bg-[#1e2028]"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <div className="relative shrink-0">
+                    <div
+                      className={`relative shrink-0 rounded-full transition-shadow ${
+                        participant.speaking
+                          ? 'ring-2 ring-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]'
+                          : ''
+                      }`}
+                    >
                       <Avatar
                         name={participant.name}
                         src={participant.avatar || undefined}
@@ -230,11 +236,13 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                     className={`inline-flex items-center gap-1 text-[10px] shrink-0 ${
                       participant.voiceBlocked
                         ? 'text-red-400'
-                        : participant.isSelf && isMuted
-                          ? 'text-red-400'
-                          : participant.connected
-                            ? 'text-emerald-400'
-                            : 'text-slate-500'
+                        : participant.speaking
+                          ? 'text-emerald-300 font-semibold'
+                          : participant.isSelf && isMuted
+                            ? 'text-red-400'
+                            : participant.connected
+                              ? 'text-emerald-400'
+                              : 'text-slate-500'
                     }`}
                   >
                     {participant.voiceBlocked ? (
@@ -242,6 +250,8 @@ export function VoiceChat({ isClosed = false }: VoiceChatProps) {
                         <MicOff className="h-3 w-3" aria-hidden="true" />
                         Blocked
                       </>
+                    ) : participant.speaking ? (
+                      'Speaking'
                     ) : participant.isSelf ? (
                       isMuted ? (
                         'Muted'
@@ -363,6 +373,9 @@ export function VoiceUserDock({
     joined,
     inputVolume,
     outputVolume,
+    audioDuckingEnabled,
+    duckingLevelPercent,
+    isMovieDucked,
     inputDevices,
     outputDevices,
     selectedInputId,
@@ -375,6 +388,8 @@ export function VoiceUserDock({
     toggleDeafen,
     setInputVolume,
     setOutputVolume,
+    setAudioDuckingEnabled,
+    setDuckingLevelPercent,
     setNoiseSuppressionMode,
     selectInputDevice,
     selectOutputDevice,
@@ -609,6 +624,58 @@ export function VoiceUserDock({
               onChange={(e) => setOutputVolume(Number(e.target.value))}
               className="w-full accent-indigo-500 cursor-pointer"
             />
+          </div>
+
+          <div className="border-t border-slate-800 pt-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  Audio Ducking
+                </p>
+                <p className="text-[10px] text-slate-400">
+                  Lower movie audio when anyone speaks
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Automatic audio ducking"
+                aria-checked={audioDuckingEnabled}
+                onClick={() => setAudioDuckingEnabled(!audioDuckingEnabled)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  audioDuckingEnabled ? 'bg-indigo-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    audioDuckingEnabled ? 'translate-x-4.5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {audioDuckingEnabled && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-slate-300">
+                  <span>Speaking movie volume</span>
+                  <span className="font-mono text-slate-200">
+                    {duckingLevelPercent}%{isMovieDucked ? ' · active' : ''}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="Movie volume while speaking"
+                  min={20}
+                  max={50}
+                  step={5}
+                  value={duckingLevelPercent}
+                  onChange={(e) =>
+                    setDuckingLevelPercent(Number(e.target.value))
+                  }
+                  className="w-full accent-indigo-500 cursor-pointer"
+                />
+              </div>
+            )}
           </div>
 
           <div className="border-t border-slate-800 pt-2.5 space-y-1.5">

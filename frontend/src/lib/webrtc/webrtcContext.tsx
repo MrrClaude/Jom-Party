@@ -10,6 +10,17 @@ import {
 } from '../../context/WebRTCContext'
 import { useAuth } from '../../hooks/useAuth'
 import {
+  clampDuckLevel,
+  computeRmsFromTimeDomain,
+  createDuckingMachineState,
+  createVadChannelState,
+  DEFAULT_AUDIO_DUCKING_CONFIG,
+  evaluateDuckingState,
+  updateVadChannel,
+  type DuckingMachineState,
+  type VadChannelState,
+} from '../audio/audioDucking'
+import {
   buildMicConstraintsForMode,
   createNoiseSuppressionSession,
   type AudioDiagnostics,
@@ -67,6 +78,8 @@ interface StoredVoicePrefs {
   selectedInputId: string
   selectedOutputId: string
   noiseSuppressionMode: NoiseSuppressionMode
+  audioDuckingEnabled: boolean
+  duckingLevelPercent: number
 }
 
 const VOICE_PREFS_STORAGE_KEY = 'mt_voice_prefs_v1'
@@ -85,6 +98,8 @@ function loadStoredVoicePrefs(): StoredVoicePrefs {
     selectedInputId: 'default',
     selectedOutputId: 'default',
     noiseSuppressionMode: 'auto',
+    audioDuckingEnabled: true,
+    duckingLevelPercent: 30,
   }
   if (typeof window === 'undefined' || !window.localStorage) {
     return defaults
@@ -114,12 +129,23 @@ function loadStoredVoicePrefs(): StoredVoicePrefs {
       VALID_NOISE_MODES.includes(parsed.noiseSuppressionMode as NoiseSuppressionMode)
         ? (parsed.noiseSuppressionMode as NoiseSuppressionMode)
         : defaults.noiseSuppressionMode
+    const audioDuckingEnabled =
+      typeof parsed.audioDuckingEnabled === 'boolean'
+        ? parsed.audioDuckingEnabled
+        : defaults.audioDuckingEnabled
+    const duckingLevelPercent =
+      typeof parsed.duckingLevelPercent === 'number' &&
+      Number.isFinite(parsed.duckingLevelPercent)
+        ? Math.max(20, Math.min(50, Math.round(parsed.duckingLevelPercent)))
+        : defaults.duckingLevelPercent
     return {
       inputVolume,
       outputVolume,
       selectedInputId,
       selectedOutputId,
       noiseSuppressionMode,
+      audioDuckingEnabled,
+      duckingLevelPercent,
     }
   } catch {
     return defaults
@@ -206,6 +232,15 @@ export function WebRTCProvider({
   const [connectedPeerCount, setConnectedPeerCount] = useState(0)
   const [joined, setJoined] = useState(false)
   const [micLevel, setMicLevel] = useState(0)
+  const [speakingUserIds, setSpeakingUserIds] = useState<string[]>([])
+  const [isMovieDucked, setIsMovieDucked] = useState(false)
+  const [duckingTargetMultiplier, setDuckingTargetMultiplier] = useState(1)
+  const [audioDuckingEnabled, setAudioDuckingEnabledState] = useState(
+    initialPrefs.audioDuckingEnabled,
+  )
+  const [duckingLevelPercent, setDuckingLevelPercentState] = useState(
+    initialPrefs.duckingLevelPercent,
+  )
   const [inputVolume, setInputVolumeState] = useState(initialPrefs.inputVolume)
   const [outputVolume, setOutputVolumeState] = useState(initialPrefs.outputVolume)
   const [inputDevices, setInputDevices] = useState<AudioDeviceOption[]>([])
@@ -234,6 +269,24 @@ export function WebRTCProvider({
   const offerSentAtRef = useRef<Map<number, number>>(new Map())
   const pendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
   const remoteAudiosRef = useRef<Map<number, AudioElementWithSink>>(new Map())
+  const vadAudioContextRef = useRef<AudioContext | null>(null)
+  const remoteVadAnalyzersRef = useRef<
+    Map<
+      number,
+      {
+        source: MediaStreamAudioSourceNode
+        analyser: AnalyserNode
+        buffer: Uint8Array<ArrayBuffer>
+      }
+    >
+  >(new Map())
+  const localVadRef = useRef<VadChannelState>(createVadChannelState())
+  const remoteVadStatesRef = useRef<Map<number, VadChannelState>>(new Map())
+  const duckingMachineRef = useRef<DuckingMachineState>(
+    createDuckingMachineState(),
+  )
+  const audioDuckingEnabledRef = useRef(initialPrefs.audioDuckingEnabled)
+  const duckingLevelPercentRef = useRef(initialPrefs.duckingLevelPercent)
   const blockedPeersRef = useRef<Set<number>>(new Set(blockedUserIds))
   const isVoiceBlockedRef = useRef<boolean>(initialVoiceBlocked)
   const micPermissionDeniedRef = useRef<boolean>(false)
@@ -266,8 +319,74 @@ export function WebRTCProvider({
       selectedInputId: selectedInputIdRef.current,
       selectedOutputId: selectedOutputIdRef.current,
       noiseSuppressionMode: noiseModeRef.current,
+      audioDuckingEnabled: audioDuckingEnabledRef.current,
+      duckingLevelPercent: duckingLevelPercentRef.current,
     })
   }, [])
+
+  const syncDuckingState = useCallback(
+    (nowMs = Date.now()) => {
+      const speakers: string[] = []
+      if (
+        localUserId !== null &&
+        joinedRef.current &&
+        !mutedRef.current &&
+        !isVoiceBlockedRef.current &&
+        !micPermissionDeniedRef.current &&
+        localVadRef.current.speaking
+      ) {
+        speakers.push(String(localUserId))
+      }
+
+      remoteVadStatesRef.current.forEach((state, peerId) => {
+        if (
+          state.speaking &&
+          !blockedPeersRef.current.has(peerId) &&
+          !deafenedRef.current &&
+          pcsRef.current.has(peerId)
+        ) {
+          speakers.push(String(peerId))
+        }
+      })
+
+      const prev = duckingMachineRef.current
+      const next = evaluateDuckingState(
+        prev,
+        speakers,
+        {
+          ...DEFAULT_AUDIO_DUCKING_CONFIG,
+          enabled: audioDuckingEnabledRef.current,
+          duckLevel: clampDuckLevel(duckingLevelPercentRef.current / 100),
+        },
+        nowMs,
+      )
+      duckingMachineRef.current = next
+
+      const speakersChanged =
+        prev.activeSpeakers.length !== next.activeSpeakers.length ||
+        prev.activeSpeakers.some((id, idx) => id !== next.activeSpeakers[idx])
+
+      if (speakersChanged) {
+        setSpeakingUserIds(next.activeSpeakers)
+        const speakingSet = new Set(next.activeSpeakers)
+        setParticipants((list) =>
+          list.map((p) => {
+            const nextSpeaking = speakingSet.has(p.id)
+            return p.speaking === nextSpeaking
+              ? p
+              : { ...p, speaking: nextSpeaking }
+          }),
+        )
+      }
+      if (prev.isDucked !== next.isDucked) {
+        setIsMovieDucked(next.isDucked)
+      }
+      if (prev.targetMultiplier !== next.targetMultiplier) {
+        setDuckingTargetMultiplier(next.targetMultiplier)
+      }
+    },
+    [localUserId],
+  )
 
   useEffect(() => {
     deafenedRef.current = isDeafened
@@ -286,6 +405,7 @@ export function WebRTCProvider({
       window.clearInterval(meterTimerRef.current)
       meterTimerRef.current = null
     }
+    localVadRef.current = createVadChannelState()
     setMicLevel(0)
   }, [])
 
@@ -296,17 +416,30 @@ export function WebRTCProvider({
 
       const data = new Uint8Array(analyser.frequencyBinCount)
       meterTimerRef.current = window.setInterval(() => {
-        if (!joinedRef.current || mutedRef.current || isVoiceBlockedRef.current) {
+        const nowMs = Date.now()
+        const canSpeak =
+          joinedRef.current &&
+          !mutedRef.current &&
+          !isVoiceBlockedRef.current &&
+          !micPermissionDeniedRef.current
+        if (!canSpeak) {
+          localVadRef.current = updateVadChannel(
+            localVadRef.current,
+            0,
+            nowMs,
+            false,
+          )
           setMicLevel(0)
           return
         }
         analyser.getByteTimeDomainData(data)
-        let sum = 0
-        for (let i = 0; i < data.length; i += 1) {
-          const normalized = (data[i] - 128) / 128
-          sum += normalized * normalized
-        }
-        const rms = Math.sqrt(sum / data.length)
+        const rms = computeRmsFromTimeDomain(data)
+        localVadRef.current = updateVadChannel(
+          localVadRef.current,
+          rms,
+          nowMs,
+          true,
+        )
         setMicLevel(Math.min(100, Math.round(rms * 350)))
       }, 120)
     },
@@ -439,7 +572,63 @@ export function WebRTCProvider({
     initDenoiserRef.current = initDenoiserForStream
   }, [initDenoiserForStream])
 
+  const attachRemoteVadAnalyser = useCallback(
+    (peerId: number, remoteStream: MediaStream) => {
+      const existing = remoteVadAnalyzersRef.current.get(peerId)
+      if (existing) {
+        try {
+          existing.source.disconnect()
+        } catch {}
+        remoteVadAnalyzersRef.current.delete(peerId)
+      }
+
+      if (typeof window === 'undefined') return
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext
+      if (!AudioCtx) return
+
+      try {
+        let ctx = vadAudioContextRef.current
+        if (!ctx || ctx.state === 'closed') {
+          ctx = new AudioCtx()
+          vadAudioContextRef.current = ctx
+        }
+        if (
+          typeof ctx.createMediaStreamSource !== 'function' ||
+          typeof ctx.createAnalyser !== 'function'
+        ) {
+          return
+        }
+        // Read-only tap: connect source -> analyser ONLY (never to destination)
+        // so voice playback volume and routing stay untouched.
+        const source = ctx.createMediaStreamSource(remoteStream)
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 512
+        source.connect(analyser)
+        remoteVadAnalyzersRef.current.set(peerId, {
+          source,
+          analyser,
+          buffer: new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount)),
+        })
+      } catch {
+        // Fallback to WebRTC inbound-rtp audioLevel stats
+      }
+    },
+    [],
+  )
+
   const removeRemoteAudio = useCallback((peerId: number) => {
+    const vadNode = remoteVadAnalyzersRef.current.get(peerId)
+    if (vadNode) {
+      try {
+        vadNode.source.disconnect()
+      } catch {}
+      remoteVadAnalyzersRef.current.delete(peerId)
+    }
+    remoteVadStatesRef.current.delete(peerId)
+
     const audio = remoteAudiosRef.current.get(peerId)
     if (audio) {
       audio.muted = true
@@ -483,6 +672,20 @@ export function WebRTCProvider({
     offerSentAtRef.current.clear()
     pendingIceRef.current.clear()
 
+    remoteVadAnalyzersRef.current.forEach((node) => {
+      try {
+        node.source.disconnect()
+      } catch {}
+    })
+    remoteVadAnalyzersRef.current.clear()
+    remoteVadStatesRef.current.clear()
+    localVadRef.current = createVadChannelState()
+    duckingMachineRef.current = createDuckingMachineState()
+    if (vadAudioContextRef.current) {
+      void vadAudioContextRef.current.close().catch(() => {})
+      vadAudioContextRef.current = null
+    }
+
     remoteAudiosRef.current.forEach((audio) => {
       audio.muted = true
       audio.pause()
@@ -498,6 +701,9 @@ export function WebRTCProvider({
     setJoined(false)
     setIsConnected(false)
     setConnectedPeerCount(0)
+    setSpeakingUserIds([])
+    setIsMovieDucked(false)
+    setDuckingTargetMultiplier(1)
     setIsMuted(isVoiceBlockedRef.current)
     setIsDeafened(false)
     setMicPermissionDenied(false)
@@ -814,6 +1020,7 @@ export function WebRTCProvider({
         audio.srcObject = remoteStream
         audio.muted = deafenedRef.current
         audio.volume = outputVolumeRef.current
+        attachRemoteVadAnalyser(peerId, remoteStream)
 
         if (
           selectedOutputIdRef.current &&
@@ -853,7 +1060,13 @@ export function WebRTCProvider({
 
       return pc
     },
-    [cleanupPeer, removeRemoteAudio, sendSignal, syncConnectionSummary],
+    [
+      attachRemoteVadAnalyser,
+      cleanupPeer,
+      removeRemoteAudio,
+      sendSignal,
+      syncConnectionSummary,
+    ],
   )
 
   const initiateOfferToPeer = useCallback(
@@ -1557,10 +1770,35 @@ export function WebRTCProvider({
     [persistCurrentPrefs],
   )
 
+  const setAudioDuckingEnabled = useCallback(
+    (enabled: boolean) => {
+      audioDuckingEnabledRef.current = enabled
+      setAudioDuckingEnabledState(enabled)
+      persistCurrentPrefs()
+      syncDuckingState()
+    },
+    [persistCurrentPrefs, syncDuckingState],
+  )
+
+  const setDuckingLevelPercent = useCallback(
+    (percent: number) => {
+      const clamped = Math.max(20, Math.min(50, Math.round(percent)))
+      duckingLevelPercentRef.current = clamped
+      setDuckingLevelPercentState(clamped)
+      persistCurrentPrefs()
+      syncDuckingState()
+    },
+    [persistCurrentPrefs, syncDuckingState],
+  )
+
   const unlockAudio = useCallback(async () => {
     const ctx = denoiserSessionRef.current?.audioContext
     if (ctx && ctx.state === 'suspended') {
       await ctx.resume().catch(() => {})
+    }
+    const vadCtx = vadAudioContextRef.current
+    if (vadCtx && vadCtx.state === 'suspended') {
+      await vadCtx.resume().catch(() => {})
     }
     let stillBlocked = false
     for (const audio of remoteAudiosRef.current.values()) {
@@ -1574,6 +1812,82 @@ export function WebRTCProvider({
     }
     setAudioBlocked(stillBlocked)
   }, [])
+
+  // Real-time multi-speaker Voice Activity Detection & Audio Ducking evaluator
+  useEffect(() => {
+    if (!joined || isClosed) return
+
+    let tickCount = 0
+    const timer = window.setInterval(() => {
+      tickCount += 1
+      const nowMs = Date.now()
+      const vadCtxRunning = vadAudioContextRef.current?.state === 'running'
+
+      // 1. Sample remote peers via Web Audio AnalyserNode when running
+      remoteVadAnalyzersRef.current.forEach((node, peerId) => {
+        const canSpeak =
+          !blockedPeersRef.current.has(peerId) && !deafenedRef.current
+        if (!canSpeak) {
+          remoteVadStatesRef.current.set(peerId, createVadChannelState())
+          return
+        }
+        if (vadCtxRunning) {
+          node.analyser.getByteTimeDomainData(node.buffer)
+          const rms = computeRmsFromTimeDomain(node.buffer)
+          const prev =
+            remoteVadStatesRef.current.get(peerId) ?? createVadChannelState()
+          remoteVadStatesRef.current.set(
+            peerId,
+            updateVadChannel(prev, rms, nowMs, true),
+          )
+        }
+      })
+
+      // 2. Zero-gesture fallback: if AudioContext is suspended (before user clicks),
+      // read WebRTC inbound-rtp audioLevel every ~360ms so remote speech still ducks movies!
+      if (!vadCtxRunning && tickCount % 3 === 0) {
+        pcsRef.current.forEach((pc, peerId) => {
+          if (
+            blockedPeersRef.current.has(peerId) ||
+            deafenedRef.current ||
+            typeof pc.getStats !== 'function'
+          ) {
+            return
+          }
+          void pc
+            .getStats()
+            .then((report) => {
+              let level = 0
+              report.forEach((stat) => {
+                const s = stat as Record<string, unknown>
+                if (
+                  s.type === 'inbound-rtp' &&
+                  (s.kind === 'audio' || s.mediaType === 'audio') &&
+                  typeof s.audioLevel === 'number'
+                ) {
+                  level = Math.max(level, s.audioLevel)
+                }
+              })
+              const prev =
+                remoteVadStatesRef.current.get(peerId) ??
+                createVadChannelState()
+              remoteVadStatesRef.current.set(
+                peerId,
+                updateVadChannel(prev, level, Date.now(), true),
+              )
+              syncDuckingState(Date.now())
+            })
+            .catch(() => {})
+        })
+      }
+
+      syncDuckingState(nowMs)
+    }, 120)
+
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [isClosed, joined, syncDuckingState])
 
   // Automatically initialize and join voice chat immediately upon entering an open room,
   // and cleanly tear down on room switch, room close, or unmount (StrictMode-safe).
@@ -1645,6 +1959,12 @@ export function WebRTCProvider({
     connectionStatus,
     joined,
     micLevel,
+    speakingUserIds,
+    isAnyoneSpeaking: speakingUserIds.length > 0,
+    isMovieDucked,
+    duckingTargetMultiplier,
+    audioDuckingEnabled,
+    duckingLevelPercent,
     inputVolume,
     outputVolume,
     inputDevices,
@@ -1662,6 +1982,8 @@ export function WebRTCProvider({
     dismissVoiceUnblockedNotice: () => setVoiceUnblockedNotice(null),
     setInputVolume,
     setOutputVolume,
+    setAudioDuckingEnabled,
+    setDuckingLevelPercent,
     setNoiseSuppressionMode,
     selectInputDevice,
     selectOutputDevice,

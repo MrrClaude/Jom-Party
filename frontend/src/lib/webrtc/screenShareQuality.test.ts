@@ -153,14 +153,18 @@ describe('screenShareQuality adaptive engine & SDP/sender tuning', () => {
 
     expect(tuned.endsWith('\r\n')).toBe(true)
     expect(tuned).toContain('stereo=1')
-    expect(tuned).toContain('maxaveragebitrate=128000')
+    expect(tuned).toContain('sprop-stereo=1')
+    expect(tuned).toContain('usedtx=0')
+    expect(tuned).toContain('maxplaybackrate=48000')
+    expect(tuned).toContain('sprop-maxcapturerate=48000')
+    expect(tuned).toContain('maxaveragebitrate=192000')
     expect(tuned).toContain('b=AS:5000')
     expect(tuned).toContain('x-google-start-bitrate=2500')
     expect(tuned).toContain('x-google-min-bitrate=1200')
     expect(tuned).toContain('x-google-max-bitrate=5000')
   })
 
-  it('applies crisp screen-sharing sender parameters (maintain-resolution, bitrate, framerate, scale)', async () => {
+  it('applies crisp screen-sharing sender parameters (maintain-resolution, bitrate, framerate, scale, high-priority audio)', async () => {
     const setVideoParams = vi.fn().mockResolvedValue(undefined)
     const setAudioParams = vi.fn().mockResolvedValue(undefined)
 
@@ -191,6 +195,9 @@ describe('screenShareQuality adaptive engine & SDP/sender tuning', () => {
     expect(videoArg.encodings[0].scaleResolutionDownBy).toBe(1)
 
     expect(setAudioParams).toHaveBeenCalledTimes(1)
-    expect(setAudioParams.mock.calls[0][0].encodings[0].maxBitrate).toBe(128_000)
+    const audioArg = setAudioParams.mock.calls[0][0]
+    expect(audioArg.encodings[0].maxBitrate).toBe(192_000)
+    expect(audioArg.encodings[0].priority).toBe('high')
+    expect(audioArg.encodings[0].networkPriority).toBe('high')
   })
 })

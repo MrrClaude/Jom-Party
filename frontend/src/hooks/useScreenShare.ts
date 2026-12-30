@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, request } from '../api/client'
 import {
+  createTabAudioLimiter,
+  type TabAudioLimiterSession,
+} from '../lib/audio/audioDucking'
+import {
   applyPreferredVideoCodecs,
   applyScreenShareSenderParameters,
   classifyConnectionQuality,
@@ -169,6 +173,8 @@ export function useScreenShare({
   const [viewerReconnectNonce, setViewerReconnectNonce] = useState(0)
 
   const localStreamRef = useRef<MediaStream | null>(null)
+  const rawDisplayStreamRef = useRef<MediaStream | null>(null)
+  const audioLimiterRef = useRef<TabAudioLimiterSession | null>(null)
   const hostPeersRef = useRef<Map<number, RTCPeerConnection>>(new Map())
   const hostPendingIceRef = useRef<Map<number, RTCIceCandidateInit[]>>(new Map())
   const hostAdaptiveRef = useRef<Map<number, AdaptivePeerState>>(new Map())
@@ -385,6 +391,20 @@ export function useScreenShare({
     stoppingRef.current = true
 
     try {
+      if (audioLimiterRef.current) {
+        audioLimiterRef.current.dispose()
+        audioLimiterRef.current = null
+      }
+
+      const rawStream = rawDisplayStreamRef.current
+      if (rawStream) {
+        rawStream.getTracks().forEach((track) => {
+          track.onended = null
+          track.stop()
+        })
+        rawDisplayStreamRef.current = null
+      }
+
       const stream = localStreamRef.current
       if (stream) {
         stream.getTracks().forEach((track) => {
@@ -471,15 +491,34 @@ export function useScreenShare({
         if (name === 'NotAllowedError' || name === 'AbortError') {
           throw firstErr
         }
-        // Fallback for browsers that reject extended audio constraints
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            frameRate: { ideal: 30 },
-          },
-          audio: true,
-        })
+        // Second attempt: keep speech processing OFF so music/movie audio is never hollowed out
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+              frameRate: { ideal: 30 },
+            },
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            } as MediaTrackConstraints,
+          })
+        } catch (secondErr) {
+          const secondName = secondErr instanceof DOMException ? secondErr.name : ''
+          if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
+            throw secondErr
+          }
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+              frameRate: { ideal: 30 },
+            },
+            audio: true,
+          })
+        }
       }
     } catch (err) {
       setStatus('idle')
@@ -509,8 +548,34 @@ export function useScreenShare({
           track.contentHint = 'music'
         } catch {}
       }
+      if (typeof track.applyConstraints === 'function') {
+        void track
+          .applyConstraints({
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          })
+          .catch(() => {})
+      }
     }
     setHasAudioTrack(audioTracks.length > 0)
+
+    // Apply transparent soft peak limiter to prevent loud movie peaks from clipping over WebRTC
+    let outgoingStream = stream
+    if (audioLimiterRef.current) {
+      audioLimiterRef.current.dispose()
+      audioLimiterRef.current = null
+    }
+    if (audioTracks[0] && videoTrack && typeof MediaStream !== 'undefined') {
+      const limiterSession = createTabAudioLimiter(audioTracks[0])
+      if (limiterSession) {
+        audioLimiterRef.current = limiterSession
+        outgoingStream = new MediaStream([
+          videoTrack,
+          limiterSession.processedTrack,
+        ])
+      }
+    }
 
     const capturedWidth = getTrackWidth(stream)
     const capturedHeight = getTrackHeight(stream)
@@ -552,8 +617,9 @@ export function useScreenShare({
         body: JSON.stringify({ label }),
       })
 
-      localStreamRef.current = stream
-      setLocalStream(stream)
+      rawDisplayStreamRef.current = stream
+      localStreamRef.current = outgoingStream
+      setLocalStream(outgoingStream)
       setIsSharingLocally(true)
       setStatus('sharing')
 
@@ -577,10 +643,15 @@ export function useScreenShare({
         (p) => p.id !== currentUserId,
       )
       await Promise.all(
-        viewers.map((viewer) => createOfferForViewer(viewer.id, stream)),
+        viewers.map((viewer) => createOfferForViewer(viewer.id, outgoingStream)),
       )
     } catch (err) {
+      if (audioLimiterRef.current) {
+        audioLimiterRef.current.dispose()
+        audioLimiterRef.current = null
+      }
       stream.getTracks().forEach((t) => t.stop())
+      rawDisplayStreamRef.current = null
       setHasAudioTrack(false)
       setStatus('error')
       setError(
@@ -1266,6 +1337,14 @@ export function useScreenShare({
     const hostAdaptive = hostAdaptiveRef.current
     const hostPrevStats = hostPrevStatsRef.current
     return () => {
+      if (audioLimiterRef.current) {
+        audioLimiterRef.current.dispose()
+        audioLimiterRef.current = null
+      }
+      if (rawDisplayStreamRef.current) {
+        rawDisplayStreamRef.current.getTracks().forEach((track) => track.stop())
+        rawDisplayStreamRef.current = null
+      }
       const stream = localStreamRef.current
       if (stream) {
         stream.getTracks().forEach((track) => track.stop())
